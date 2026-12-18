@@ -11,13 +11,15 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/gturro/rocket-tracker/backend/internal/database"
 	apphttp "github.com/gturro/rocket-tracker/backend/internal/transport/http"
-	appmqtt "github.com/gturro/rocket-tracker/backend/internal/transport/mqtt"
 )
 
 func main() {
 	// Docker Compose already injects environment variables.
 	// godotenv is optional for local development.
+
+	log.Println("Starting server...")
 
 	if os.Getenv("DOCKER_ENV") != "true" {
 		if err := godotenv.Load(); err != nil {
@@ -32,32 +34,31 @@ func main() {
 	)
 	defer stop()
 
-	mqttClient, err := appmqtt.NewClient(appmqtt.Options{
-		Broker:   os.Getenv("MQTT_BROKER"),
-		ClientID: "rocket-launch-service",
-		Username: os.Getenv("MQTT_USERNAME"),
-		Password: os.Getenv("MQTT_PASSWORD"),
-	})
-
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer mqttClient.Close()
-
-	time.Sleep(10 * time.Second)
-
-	err = mqttClient.Publish(
-		"launch/status",
-		1,
-		false,
-		"Test from server",
-	)
-
-	if err != nil {
-		log.Printf("Failed to publish MQTT message: %v", err)
+	// Initialize database
+	dbPath := os.Getenv("DATABASE_PATH")
+	if dbPath == "" {
+		dbPath = "rocket-tracker.db"
 	}
 
-	router := apphttp.NewRouter()
+	db, err := database.Open(ctx, dbPath)
+	log.Printf("DATABASE: opening %q", dbPath)
+	if err != nil {
+		log.Fatalf("Failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	var ota *apphttp.OTAStore
+	otaDir, otaOrigin := os.Getenv("OTA_STORAGE_DIR"), os.Getenv("OTA_PUBLIC_ORIGIN")
+	if otaDir != "" || otaOrigin != "" {
+		ota, err = apphttp.OpenOTAStore(otaDir, otaOrigin)
+		if err != nil {
+			log.Fatalf("OTA configuration: %v", err)
+		}
+		defer ota.Close()
+	} else {
+		log.Println("OTA endpoints disabled: OTA storage and public origin not configured")
+	}
+	router := apphttp.NewRouterWithOTA(db, ota)
 
 	server := &http.Server{
 		Addr:              ":8080",
