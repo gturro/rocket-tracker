@@ -1,20 +1,4 @@
-networks:
-  backend:
-    driver: bridge
-
-services:
-  nginx:
-    build:
-      context: ./nginx-proxy
-    container_name: nginx-proxy
-    ports:
-      - "8088:80"
-    depends_on:
-      - api
-      - mqtt
-    networks:
-      - backend
-      
+services:      
   api:
     build:
       context: .
@@ -34,7 +18,7 @@ services:
       - ./data:/app/data
       - ./ota-releases:/app/ota:ro
     networks:
-      - backend
+      - rocket_tracker_network
     restart: unless-stopped
 
   publisher:
@@ -53,7 +37,7 @@ services:
     volumes:
       - ./data:/app/data
     networks:
-      - backend
+      - rocket_tracker_network
     restart: unless-stopped
 
   ingestion:
@@ -72,16 +56,22 @@ services:
     volumes:
       - ./data:/app/data
     networks:
-      - backend
+      - rocket_tracker_network
     restart: unless-stopped
     
   mqtt:
     image: eclipse-mosquitto:2
     container_name: rocket-launch-mqtt
+    
     volumes:
       - ./mosquitto/config:/mosquitto/config
       - ./mosquitto/data:/mosquitto/data
       - ./mosquitto/log:/mosquitto/log
     networks:
-      - backend
+      - rocket_tracker_network
     restart: unless-stopped
+
+networks:
+  rocket_tracker_network:
+    driver: bridge
+    name: rocket_tracker_network
