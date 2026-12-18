@@ -11,8 +11,9 @@ uses MQTT for status messages.
 - `mosquitto/` — MQTT broker configuration.
 - `docs/` — Project requirements, design, and architecture.
 
-The project is under active development. Launch ingestion is not implemented
-yet, and some API routes and MQTT messages are placeholders. Telemetry and
+The project is under active development. The ingestion service retrieves
+launch schedules and status events from the configured provider; some MQTT
+messages are still placeholders. Telemetry and
 trajectory features are planned simulations, not live rocket data.
 
 ## Run with Docker Compose
@@ -25,20 +26,48 @@ the services:
 docker compose up --build
 ```
 
-The API health check is available at [http://localhost:8080/health](http://localhost:8080/health).
-The reverse proxy listens on port `80`.
+The reverse proxy listens only at `127.0.0.1:8088`; its public HTTPS/WSS
+endpoint requires a separately configured Tailscale Funnel. Local health is
+available at [http://127.0.0.1:8088/health](http://127.0.0.1:8088/health).
+See [deployment](docs/02-architecture/deployment.md) for provisioning,
+Funnel, rotation, and rollback.
+
+The API and ingestion service share `./data/rocket-tracker.db` by default.
+If overriding `DATABASE_PATH` for Compose, use a path inside `/app/data`.
+Back up the database before upgrading. Databases using the current baseline
+are migrated automatically; older unsupported schemas require a new database.
+The ingestion service uses the single provider configured in the database.
+Set `ORBITALRADAR_COOKIE` and `ORBITALRADAR_TOKEN` in the private `.env`
+when required by the provider; never commit their values. If the cookie is
+bound to a browser user agent, set `ORBITALRADAR_USER_AGENT` to match.
+These credentials can expire and must be refreshed manually.
+
+Ingestion fetches a complete schedule at 00:00 UTC, on first startup, and
+after a missed or failed sync. Failures are logged and retried every five
+minutes. The optional event stream reconnects after disconnection. Status
+events are stored in SQLite; this does not yet publish those events to MQTT.
+Only launches with a matching seeded rocket name are imported. The provider
+response and streaming endpoint may change, and live access requires valid
+provider credentials.
 
 ## API
 
-- `GET /health` — service health
-- `GET /api/v1/launches/next` — next launch information
-- `GET /api/v1/rocket-configurations` — rocket countdown configurations
-- `POST /api/v1/devices/{device_id}/heartbeat` — device heartbeat
+- `GET /health` — public service health
+- `GET /api/v1/launches/next/compact` — device bearer token required
+- `POST /api/v1/devices/{device_id}/heartbeat` — own device token required
+- `POST /api/v1/testlaunch/time` — device bearer token required; send
+  `{"time":120}` to override the next launch time to 120 seconds from now
+  for testing. The override is shared by devices in the API process, is
+  discarded on restart, and does not change the stored schedule.
+
+Other device API operations are denied; administrative HTTP access is not
+implemented. MQTT credentials and ACLs are separate from HTTP tokens.
 
 ## Firmware
 
 Install PlatformIO, copy `firmware/example/config.example.h` to
-`firmware/secrets/config.h`, and set the Wi-Fi and MQTT values for your setup.
+`firmware/secrets/config.h`, and provision Wi-Fi, MQTT, the device HTTP token,
+HTTPS/WSS URLs, and trusted CA certificates locally.
 Build the firmware with:
 
 ```sh

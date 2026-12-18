@@ -5,6 +5,10 @@
 !.env.example
 
 data/
+ota-releases/
+firmware/secrets/
+firmware/.pio/
+firmware/release/
 *.db
 *.db-shm
 *.db-wal
@@ -15,3 +19,7 @@ tmp/
 
 .idea/
 .vscode/
+
+node_modules
+*.log
+.DS_Store

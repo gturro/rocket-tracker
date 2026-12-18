@@ -1,0 +1,657 @@
+openapi: 3.1.0
+info:
+  title: Rocket Tracker HTTP API
+  version: 0.1.0-draft
+  summary: Draft target device interface for Rocket Tracker
+  description: |
+    The compact-launch, heartbeat, OTA, and test launch time operations below
+    describe the current device interface. The other operations and schemas
+    are draft targets and are not accessible to devices.
+
+    The contract follows the conceptual model in docs/03-design/data-model.md.
+    Provider selection, lifecycle-status vocabulary, launch-selection rules,
+    freshness thresholds, and exact synchronization policy remain TBD.
+    `SCHEDULED` in the examples is illustrative and aligned with the
+    state-machine/MQTT proposal; it does not finalize the status vocabulary.
+    Compact trajectory values are illustrative and must not be interpreted
+    as live rocket or ground-station measurements.
+
+    Device requests require a separately provisioned bearer token. A device
+    can read the compact launch, record only its own heartbeat, and set a
+    shared test launch time, and fetch its own OTA release. All other
+    /api/v1 operations are denied;
+    administrative HTTP access is not yet implemented. Rate limits remain TBD.
+servers:
+  - url: /
+    description: Relative to the deployment's configured API origin
+security:
+  - deviceBearer: []
+tags:
+  - name: Launches
+    description: Proposed read-only launch schedule interface
+  - name: Rocket configurations
+    description: Proposed rocket type and timed event definitions
+  - name: Devices
+    description: Proposed device heartbeat interface
+paths:
+  /health:
+    get:
+      summary: Public minimal health check
+      security: []
+      responses:
+        "200":
+          description: Service is running.
+  /api/v1/launches/next/compact:
+    get:
+      tags: [Launches]
+      summary: Retrieve the next compact launch for a device
+      responses:
+        "200":
+          description: Compact launch with events and trajectory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, rocket, mission, net, location, simulated, events, trajectory]
+                properties:
+                  id: {type: string}
+                  rocket: {type: string}
+                  mission: {type: string}
+                  net: {type: string}
+                  location: {type: string}
+                  simulated: {type: boolean}
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      required: [n, p, t]
+                      properties:
+                        n: {type: string}
+                        p: {type: string}
+                        t: {type: number}
+                  trajectory:
+                    type: object
+                    required: [rocket, stage]
+                    properties:
+                      rocket: {type: array, items: {type: array, items: {type: number}}}
+                      stage: {type: array, items: {type: array, items: {type: number}}}
+                      separation: {type: array, items: {type: number}}
+        "401":
+          description: Missing, malformed, invalid, or revoked bearer token.
+        "404":
+          description: No launch found.
+        "500":
+          description: Launch data could not be read or converted.
+        "503":
+          description: Authentication storage unavailable.
+  /api/v1/testlaunch/time:
+    post:
+      tags: [Launches]
+      summary: Override the next launch time for testing
+      description: |
+        Sets the displayed next launch time relative to the current time, in
+        seconds. The override is shared by devices in the API process, is
+        discarded on restart, and does not change the stored schedule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                time: {type: integer, description: Offset from the current time in seconds.}
+      responses:
+        "204":
+          description: Test launch time set.
+        "400":
+          description: Invalid request body.
+        "401":
+          description: Missing, malformed, invalid, or revoked bearer token.
+        "503":
+          description: Authentication storage unavailable.
+  /api/v1/ota/manifest:
+    get:
+      tags: [Devices]
+      summary: Get the authenticated device's current OTA release
+      description: Returns a SHA-256 digest and an absolute HTTPS firmware URL.
+      responses:
+        "200":
+          description: The device's release manifest.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, url, sha256]
+                properties:
+                  version: {type: integer, minimum: 1, maximum: 4294967295}
+                  url: {type: string, format: uri}
+                  sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
+        "401": {description: Missing or invalid device token.}
+        "404": {description: No release for this device.}
+        "500": {description: Invalid release or unavailable storage.}
+        "503": {description: OTA or authentication is unavailable.}
+  /api/v1/ota/firmware/{version}:
+    get:
+      tags: [Devices]
+      summary: Download a version of the authenticated device's firmware
+      parameters:
+        - in: path
+          name: version
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 4294967295}
+      responses:
+        "200":
+          description: Firmware image.
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "400": {description: Invalid version.}
+        "401": {description: Missing or invalid device token.}
+        "404": {description: Image not found for this device.}
+        "500": {description: Invalid image or unavailable storage.}
+        "503": {description: OTA or authentication is unavailable.}
+  /api/v1/rocket-configurations:
+    get:
+      tags:
+        - Rocket configurations
+      operationId: listRocketConfigurations
+      summary: Retrieve rocket configurations and timed event sequences
+      description: |
+        Configurations are associated with rocket types, not individual launches.
+        Events are ordered by offset and are illustrative plans, not proof that
+        an event occurred. Refresh and event confirmation policies remain open.
+      responses:
+        "200":
+          description: Available rocket configurations.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [configurations]
+                properties:
+                  configurations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RocketConfiguration"
+              example:
+                configurations:
+                  - rocket_type: "rocket-type-001"
+                    freshness: current
+                    countdown:
+                      reference: scheduled_launch_time
+                    events:
+                      - event_id: "fuel-loading"
+                        name: "Fuel loading"
+                        timing:
+                          offset_seconds: -3600
+                      - event_id: "stage-separation"
+                        name: "Stage separation"
+                        timing:
+                          offset_seconds: 180
+        "503":
+          description: Rocket configurations are temporarily unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/devices/{device_id}/heartbeat:
+    post:
+      tags:
+        - Devices
+      operationId: recordDeviceHeartbeat
+      summary: Record a periodic device heartbeat
+      description: |
+        The backend records its own receipt time. The bearer token must belong
+        to the device in the path. A heartbeat is independent of MQTT
+        connectivity and does not prove launch data is current.
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "204":
+          description: Heartbeat accepted and receipt recorded.
+        "401":
+          description: Missing, malformed, invalid, or revoked bearer token.
+        "403":
+          description: The token belongs to another device.
+        "500":
+          description: The heartbeat could not be recorded.
+        "503":
+          description: Authentication storage unavailable.
+  /api/v1/launches/next:
+    get:
+      tags:
+        - Launches
+      operationId: getNextLaunch
+      summary: Read the next scheduled launch snapshot
+      description: |
+        Returns the next launch selected from the latest usable schedule
+        snapshot, with explicit availability and freshness. When a last-known
+        launch is stale, it may be returned for context but MUST NOT be
+        presented by consumers as current.
+
+        A successful evaluation with no matching launch returns HTTP 200 with
+        availability `missing`, a null `launch`, and freshness `unknown`.
+        An available launch whose schedule is stale returns HTTP 200 with
+        availability `available` and freshness `stale`. If the service cannot
+        determine the result, it returns an error response instead.
+
+        "Next" is the earliest known NET among launches whose status is neither
+        `SUCCEED` nor `ABORT`, even if NET is in the past. Launches without NET
+        are excluded; ties use the local launch ID. Window start is not a
+        substitute for NET. `evaluated_at` records the server's UTC
+        evaluation time; it is not a launch time and must not be used as one.
+        `rocket_configuration` is selected by the launch's rocket_type and is
+        null if no configuration matches or no launch is returned.
+      responses:
+        "200":
+          description: The schedule evaluation completed, including an empty result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NextLaunchResponse"
+              examples:
+                current:
+                  summary: Current schedule with an available next launch
+                  value:
+                    evaluated_at: "2026-12-08T16:30:00Z"
+                    availability: available
+                    freshness: current
+                    rocket_configuration: null
+                    launch:
+                      launch_id: "launch-opaque-001"
+                      provider: "provider-opaque"
+                      provider_id: "provider-launch-1842"
+                      rocket_type: "rocket-type-001"
+                      name: "Example Mission"
+                      mission_name: "Example Mission"
+                      status: "SCHEDULED"
+                      net: "2026-12-09T10:30:00Z"
+                      window_start: "2026-12-09T10:00:00Z"
+                      window_end: "2026-12-09T12:00:00Z"
+                      created_at: "2026-12-01T09:00:00Z"
+                      updated_at: "2026-12-08T15:45:00Z"
+                      status_snapshot:
+                        status: "SCHEDULED"
+                        observed_at: "2026-12-08T15:40:00Z"
+                        received_at: "2026-12-08T15:45:00Z"
+                        source: "provider-opaque"
+                        freshness: current
+                    latest_sync:
+                      sync_id: "sync-opaque-039"
+                      source: "provider-opaque"
+                      started_at: "2026-12-08T15:44:00Z"
+                      completed_at: "2026-12-08T15:45:00Z"
+                      status: success
+                      received_at: "2026-12-08T15:45:00Z"
+                      freshness: current
+                stale:
+                  summary: Last-known schedule retained after a failed refresh
+                  value:
+                    evaluated_at: "2026-12-08T16:30:00Z"
+                    availability: available
+                    freshness: stale
+                    rocket_configuration: null
+                    launch:
+                      launch_id: "launch-opaque-001"
+                      provider: "provider-opaque"
+                      provider_id: "provider-launch-1842"
+                      rocket_type: "rocket-type-001"
+                      name: "Example Mission"
+                      mission_name: "Example Mission"
+                      status: "SCHEDULED"
+                      net: "2026-12-09T10:30:00Z"
+                      window_start: "2026-12-09T10:00:00Z"
+                      window_end: "2026-12-09T12:00:00Z"
+                      created_at: "2026-12-01T09:00:00Z"
+                      updated_at: "2026-12-08T12:00:00Z"
+                      status_snapshot: null
+                    latest_sync:
+                      sync_id: "sync-opaque-040"
+                      source: "provider-opaque"
+                      started_at: "2026-12-08T16:00:00Z"
+                      completed_at: "2026-12-08T16:00:05Z"
+                      status: failed
+                      received_at: null
+                      freshness: stale
+                      error: "Provider refresh failed; last usable schedule retained."
+                missing:
+                  summary: No matching launch in the evaluated schedule
+                  value:
+                    evaluated_at: "2026-12-08T16:30:00Z"
+                    availability: missing
+                    freshness: unknown
+                    rocket_configuration: null
+                    launch: null
+                    latest_sync: null
+        "500":
+          description: An unexpected server error prevented schedule evaluation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error:
+                  code: internal_error
+                  message: "The launch snapshot could not be read."
+                  request_id: "req-opaque-102"
+        "503":
+          description: The service is temporarily unable to evaluate the schedule.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error:
+                  code: schedule_unavailable
+                  message: "The launch schedule is temporarily unavailable."
+                  request_id: "req-opaque-103"
+components:
+  securitySchemes:
+    deviceBearer:
+      type: http
+      scheme: bearer
+      description: Per-device token provisioned by the operator CLI.
+  schemas:
+    RocketConfiguration:
+      type: object
+      additionalProperties: false
+      required: [rocket_type, freshness, countdown, events]
+      properties:
+        rocket_type:
+          type: string
+          minLength: 1
+        freshness:
+          $ref: "#/components/schemas/Freshness"
+        updated_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        countdown:
+          type: object
+          additionalProperties: false
+          required: [reference]
+          properties:
+            reference:
+              const: scheduled_launch_time
+              description: Resolve against the upcoming launch's scheduled time.
+        events:
+          type: array
+          minItems: 1
+          description: |
+            Planned sequence in event order. The first and last entries
+            delimit the MQTT phase; confirmation rules are TBD.
+          items:
+            $ref: "#/components/schemas/PlannedLaunchEvent"
+    PlannedLaunchEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, name, timing]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        phase:
+          type: string
+          description: Optional descriptive phase from the event catalog.
+        timing:
+          description: |
+            Offset seconds relative to the selected launch's scheduled liftoff
+            time; negative values occur before it. Fractions are supported.
+          type: object
+          additionalProperties: false
+          required: [offset_seconds]
+          properties:
+            offset_seconds:
+              type: number
+    UtcTimestamp:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$'
+      description: RFC 3339 timestamp expressed in UTC with a trailing Z.
+      examples:
+        - "2026-12-08T16:30:00Z"
+    Freshness:
+      type: string
+      enum:
+        - current
+        - stale
+        - unknown
+      description: |
+        Assessment for the associated data class. Thresholds are TBD.
+        Consumers must not present stale or unknown data as current.
+    NextLaunchResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - evaluated_at
+        - availability
+        - freshness
+        - launch
+        - latest_sync
+        - rocket_configuration
+      properties:
+        evaluated_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        availability:
+          type: string
+          enum:
+            - available
+            - missing
+          description: Whether evaluation found a launch to return.
+        freshness:
+          $ref: "#/components/schemas/Freshness"
+        launch:
+          oneOf:
+            - $ref: "#/components/schemas/Launch"
+            - type: "null"
+          description: |
+            Present for availability `available`, including when the value is
+            stale; null for availability `missing`.
+        latest_sync:
+          oneOf:
+            - $ref: "#/components/schemas/ProviderSyncSnapshot"
+            - type: "null"
+          description: Latest known provider synchronization, if available.
+        rocket_configuration:
+          oneOf:
+            - $ref: "#/components/schemas/RocketConfiguration"
+            - type: "null"
+          description: Configuration matching the selected launch's rocket type, or null.
+      allOf:
+        - if:
+            required:
+              - availability
+            properties:
+              availability:
+                const: missing
+          then:
+            properties:
+              launch:
+                type: "null"
+              rocket_configuration:
+                type: "null"
+              freshness:
+                const: unknown
+        - if:
+            required:
+              - availability
+            properties:
+              availability:
+                const: available
+          then:
+            properties:
+              launch:
+                $ref: "#/components/schemas/Launch"
+              freshness:
+                enum:
+                  - current
+                  - stale
+                  - unknown
+            description: An available result must contain a launch object.
+      description: |
+        For availability `missing`, freshness is `unknown` and launch is null.
+        For availability `available`, launch is non-null and freshness is
+        `current`, `stale`, or `unknown`. A stale launch is last-known context,
+        not a current schedule.
+    Launch:
+      type: object
+      additionalProperties: false
+      required:
+        - launch_id
+        - provider
+        - provider_id
+        - rocket_type
+        - status
+        - created_at
+        - updated_at
+        - status_snapshot
+      properties:
+        launch_id:
+          type: string
+          minLength: 1
+          description: Stable, opaque Rocket Tracker identity.
+        provider:
+          type: string
+          minLength: 1
+          description: Opaque source namespace for this provider-backed launch.
+        provider_id:
+          type: string
+          minLength: 1
+          description: Opaque identity assigned by the provider.
+        rocket_type:
+          type: string
+          minLength: 1
+          description: Rocket type ID used to select the applicable configuration.
+        name:
+          type: string
+          description: Human-readable launch name when supplied.
+        mission_name:
+          type: string
+          description: Human-readable mission name when supplied.
+        status:
+          type: string
+          enum: [SCHEDULED, GO, HOLD, ABORT, SUCCEED]
+          description: Latest known lifecycle state.
+        net:
+          $ref: "#/components/schemas/UtcTimestamp"
+        window_start:
+          $ref: "#/components/schemas/UtcTimestamp"
+        window_end:
+          $ref: "#/components/schemas/UtcTimestamp"
+        created_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        status_snapshot:
+          oneOf:
+            - $ref: "#/components/schemas/LaunchStatusSnapshot"
+            - type: "null"
+          description: Latest known status context, if one is available.
+      description: |
+        Stable launch record. Schedule window bounds are optional independently
+        and are planned times, not actual launch times. No actual launch time
+        is inferred from schedule or receipt timestamps.
+    LaunchStatusSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - received_at
+        - source
+        - freshness
+      properties:
+        status:
+          type: string
+          minLength: 1
+          description: |
+            State represented by this snapshot; the canonical vocabulary is
+            TBD.
+        observed_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        received_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        source:
+          type: string
+          minLength: 1
+          description: Opaque provider, system, or simulation source identity.
+        freshness:
+          $ref: "#/components/schemas/Freshness"
+      description: Latest known status and its source/receipt context.
+    ProviderSyncSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - sync_id
+        - source
+        - started_at
+        - completed_at
+        - status
+        - received_at
+        - freshness
+      properties:
+        sync_id:
+          type: string
+          minLength: 1
+          description: Opaque identity for the synchronization attempt.
+        source:
+          type: string
+          minLength: 1
+          description: Opaque identity of the configured source.
+        started_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        completed_at:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+          description: Null while an attempt is still running or if unknown.
+        status:
+          type: string
+          enum:
+            - success
+            - failed
+            - partial
+            - unavailable
+          description: Synchronization outcome vocabulary from the target model.
+        received_at:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+          description: Time usable response data entered the system, if any.
+        freshness:
+          $ref: "#/components/schemas/Freshness"
+        error:
+          type: string
+          description: Safe operational explanation; must not contain credentials.
+      description: Latest known synchronization attempt and data-freshness context.
+    ApiError:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              minLength: 1
+              description: Stable machine-readable error category.
+            message:
+              type: string
+              minLength: 1
+              description: Safe human-readable explanation; must not expose secrets.
+            request_id:
+              type: string
+              description: Optional correlation identifier when available.
+      description: Proposed common error envelope.

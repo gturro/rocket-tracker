@@ -31,8 +31,8 @@ build/
 # =====================================================
 .pio/
 firmware/release
-firmware/scripts
-config.h
+firmware/scripts/*
+!firmware/scripts/release-ota.sh
 
 # Go workspace
 go.work
@@ -50,10 +50,14 @@ go.work.sum
 
 # Database data directory
 data/
+ota-releases/
 
 # =====================================================
-# DOCKER
+# MOSQUITTO
 # =====================================================
+acl
+passwd
+
 
 # Local Docker overrides
 docker-compose.override.yml
@@ -74,6 +78,7 @@ logs/
 *.swp
 *.swo
 *~
+*.code-workspace
 
 # =====================================================
 # OS
@@ -107,3 +112,12 @@ coverage.html
 # =====================================================
 
 *.generated.go
+
+
+# =====================================================
+# SCRIPTS
+# =====================================================
+build-macos.sh
+deploy-macos.sh
+upload-linux.sh
+setup-secrets.sh
