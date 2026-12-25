@@ -1,10 +1,13 @@
 package http
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -12,12 +15,15 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/gturro/rocket-tracker/backend/internal/remoteconfig"
 	"github.com/gturro/rocket-tracker/backend/internal/repository"
 )
 
 type api struct {
-	store *repository.Store
-	ota   *OTAStore
+	store      *repository.Store
+	ota        *OTAStore
+	actions    *remoteconfig.Store
+	adminToken string
 }
 
 func NewRouter(db *sql.DB) http.Handler {
@@ -25,7 +31,20 @@ func NewRouter(db *sql.DB) http.Handler {
 }
 
 func NewRouterWithOTA(db *sql.DB, ota *OTAStore) http.Handler {
-	a := &api{store: repository.New(db), ota: ota}
+	actions := remoteconfig.NewStore(db)
+	if err := actions.Load(context.Background()); err != nil {
+		// The cache remains usable and will surface storage failures on config requests.
+		// Heartbeat timestamp recording is independent of action delivery.
+	}
+	return NewRouterWithActions(db, ota, actions, os.Getenv("ADMIN_API_TOKEN"))
+}
+
+func NewRouterWithActions(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store, adminToken ...string) http.Handler {
+	token := ""
+	if len(adminToken) > 0 {
+		token = adminToken[0]
+	}
+	a := &api{store: repository.New(db), ota: ota, actions: actions, adminToken: token}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.Recoverer)
@@ -34,11 +53,22 @@ func NewRouterWithOTA(db *sql.DB, ota *OTAStore) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	r.Route("/api/v1/admin", func(r chi.Router) {
+		r.Use(a.authenticateAdmin)
+		r.Put("/devices/{id}/config", a.setDeviceConfig)
+		r.Put("/devices/{id}/config/brightness", a.setDeviceBrightness)
+		r.Post("/devices/{id}/config/reset-nvs", a.setDeviceResetNVS)
+		r.Put("/devices/{id}/brightness", a.setDeviceBrightness)
+		r.Post("/devices/{id}/reset-nvs", a.setDeviceResetNVS)
+	})
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(a.authenticateDevice)
 		r.Get("/launches/next/compact", a.nextCompactLaunch)
 		r.Get("/ota/manifest", a.otaManifest)
 		r.Get("/ota/firmware/{version}", a.otaFirmware)
+		r.Post("/devices/heartbeat", a.heartbeatCanonical)
+		r.Get("/devices/config", a.deviceConfig)
 		r.Post("/devices/{id}/heartbeat", a.heartbeat)
 		r.Post("/testlaunch/time", a.testLaunchTime)
 		r.NotFound(forbidden)
@@ -93,8 +123,135 @@ func (a *api) heartbeat(w http.ResponseWriter, r *http.Request) {
 		forbidden(w, r)
 		return
 	}
+	a.recordHeartbeatAndRespond(w, r, deviceID)
+}
+
+func (a *api) heartbeatCanonical(w http.ResponseWriter, r *http.Request) {
+	deviceID, _ := r.Context().Value(deviceIDKey{}).(string)
+	if deviceID == "" {
+		forbidden(w, r)
+		return
+	}
+	a.recordHeartbeatAndRespond(w, r, deviceID)
+}
+
+func (a *api) recordHeartbeatAndRespond(w http.ResponseWriter, r *http.Request, deviceID string) {
 	if err := a.store.RecordHeartbeat(r.Context(), deviceID, time.Now()); err != nil {
 		respond(w, nil, err)
+		return
+	}
+	if a.actions.Pending(deviceID) {
+		writeJSON(w, http.StatusOK, map[string]bool{"config": true})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) deviceConfig(w http.ResponseWriter, r *http.Request) {
+	deviceID, _ := r.Context().Value(deviceIDKey{}).(string)
+	if deviceID == "" {
+		forbidden(w, r)
+		return
+	}
+	payload, ok, err := a.actions.Consume(r.Context(), deviceID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "configuration unavailable")
+		return
+	}
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(payload)
+}
+
+func readActionBody(w http.ResponseWriter, r *http.Request) (json.RawMessage, bool) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid action payload")
+		return nil, false
+	}
+	if len(raw) == 0 || len(raw) > 4096 {
+		writeError(w, http.StatusBadRequest, "invalid action payload")
+		return nil, false
+	}
+	return json.RawMessage(raw), true
+}
+
+func (a *api) setDeviceConfig(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if deviceID == "" {
+		writeError(w, http.StatusBadRequest, "invalid device id")
+		return
+	}
+	payload, ok := readActionBody(w, r)
+	if !ok {
+		return
+	}
+	if err := a.actions.Publish(r.Context(), deviceID, payload); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		if _, validationErr := remoteconfig.ParsePayload(payload); validationErr != nil {
+			writeError(w, http.StatusBadRequest, validationErr.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "configuration unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) setDeviceBrightness(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if deviceID == "" {
+		writeError(w, http.StatusBadRequest, "invalid device id")
+		return
+	}
+	payload, ok := readActionBody(w, r)
+	if !ok {
+		return
+	}
+	normalized, err := remoteconfig.ParsePayload(payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(normalized, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid action payload")
+		return
+	}
+	if _, exists := fields["brightness"]; !exists {
+		writeError(w, http.StatusBadRequest, "brightness is required")
+		return
+	}
+	if err := a.actions.Publish(r.Context(), deviceID, normalized); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "configuration unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) setDeviceResetNVS(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if deviceID == "" {
+		writeError(w, http.StatusBadRequest, "invalid device id")
+		return
+	}
+	if err := a.actions.SetResetNVS(r.Context(), deviceID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "configuration unavailable")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

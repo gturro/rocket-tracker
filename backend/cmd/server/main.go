@@ -12,6 +12,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/gturro/rocket-tracker/backend/internal/database"
+	"github.com/gturro/rocket-tracker/backend/internal/remoteconfig"
 	apphttp "github.com/gturro/rocket-tracker/backend/internal/transport/http"
 )
 
@@ -58,7 +59,11 @@ func main() {
 	} else {
 		log.Println("OTA endpoints disabled: OTA storage and public origin not configured")
 	}
-	router := apphttp.NewRouterWithOTA(db, ota)
+	actions := remoteconfig.NewStore(db)
+	if err := actions.Load(ctx); err != nil {
+		log.Fatalf("Remote configuration: failed to load pending actions: %v", err)
+	}
+	router := apphttp.NewRouterWithActions(db, ota, actions, os.Getenv("ADMIN_API_TOKEN"))
 
 	server := &http.Server{
 		Addr:              ":8080",

@@ -67,6 +67,16 @@ A device represents an ESP32 installation and its OLED presentation endpoint.
 Credentials, secrets, network addresses, and hardware-specific configuration
 are operational concerns and are not part of this conceptual model.
 
+### Pending remote device actions
+
+A pending remote action is a one-row-per-device queue entry containing exactly
+one of `{"brightness":N}`, with `N` from 0 through 255, or
+`{"resetNvs":true}`. The SQLite row is durable state and is rehydrated into a
+process-local in-memory cache at API startup. The heartbeat lookup checks only
+that cache. The config endpoint consumes the payload and removes both its cache
+entry and SQLite row. Replacing an action for a device replaces its existing
+pending payload.
+
 ### Rocket configuration and planned event sequence
 
 A rocket configuration identifies a rocket type and supplies countdown

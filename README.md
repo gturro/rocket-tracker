@@ -54,14 +54,27 @@ provider credentials.
 
 - `GET /health` — public service health
 - `GET /api/v1/launches/next/compact` — device bearer token required
-- `POST /api/v1/devices/{device_id}/heartbeat` — own device token required
+- `POST /api/v1/devices/heartbeat` — own device token required; returns
+  `204` with no action or `200 {"config":true}` when an action is pending
+- `GET /api/v1/devices/config` — own device token required; returns one pending
+  `{"brightness":N}` or `{"resetNvs":true}` payload, then consumes it
+- `POST /api/v1/devices/{device_id}/heartbeat` — legacy compatibility route;
+  the bearer token must match the path device
 - `POST /api/v1/testlaunch/time` — device bearer token required; send
   `{"time":120}` to override the next launch time to 120 seconds from now
   for testing. The override is shared by devices in the API process, is
   discarded on restart, and does not change the stored schedule.
+- `PUT /api/v1/admin/devices/{device_id}/config` — `Bearer <ADMIN_API_TOKEN>`
+  admin authorization; accepts exactly `{"brightness":N}` or
+  `{"resetNvs":true}`
+- `PUT /api/v1/admin/devices/{device_id}/brightness` — admin authorization;
+  accepts `{"brightness":N}` with `N` from 0 through 255
+- `POST /api/v1/admin/devices/{device_id}/reset-nvs` — admin authorization;
+  queues `{"resetNvs":true}`
 
-Other device API operations are denied; administrative HTTP access is not
-implemented. MQTT credentials and ACLs are separate from HTTP tokens.
+Set `ADMIN_API_TOKEN` to enable administrative configuration endpoints.
+Other device API operations are denied. MQTT credentials and ACLs are separate
+from HTTP and admin tokens.
 
 ## Firmware
 

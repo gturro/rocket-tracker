@@ -19,8 +19,9 @@ info:
     Device requests require a separately provisioned bearer token. A device
     can read the compact launch, record only its own heartbeat, and set a
     shared test launch time, and fetch its own OTA release. All other
-    /api/v1 operations are denied;
-    administrative HTTP access is not yet implemented. Rate limits remain TBD.
+    /api/v1 operations are denied. Administrative configuration endpoints use
+    a separate `ADMIN_API_TOKEN`; they are not available when it is unset.
+    Rate limits remain TBD.
 servers:
   - url: /
     description: Relative to the deployment's configured API origin
@@ -195,6 +196,172 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+  /api/v1/admin/devices/{device_id}/config:
+    put:
+      tags:
+        - Devices
+      operationId: setAuthenticatedDeviceConfig
+      summary: Queue a remote device configuration action
+      security:
+        - adminBearer: []
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [brightness]
+                  additionalProperties: false
+                  properties:
+                    brightness:
+                      type: integer
+                      minimum: 0
+                      maximum: 255
+                - type: object
+                  required: [resetNvs]
+                  additionalProperties: false
+                  properties:
+                    resetNvs:
+                      type: boolean
+                      const: true
+      responses:
+        "204":
+          description: Action queued.
+        "400":
+          description: Invalid action payload.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Configuration storage unavailable.
+  /api/v1/admin/devices/{device_id}/brightness:
+    put:
+      tags:
+        - Devices
+      summary: Queue a brightness action
+      security:
+        - adminBearer: []
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [brightness]
+              additionalProperties: false
+              properties:
+                brightness:
+                  type: integer
+                  minimum: 0
+                  maximum: 255
+      responses:
+        "204":
+          description: Brightness action queued.
+        "400":
+          description: Invalid brightness.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+  /api/v1/admin/devices/{device_id}/reset-nvs:
+    post:
+      tags:
+        - Devices
+      summary: Queue an NVS reset action
+      security:
+        - adminBearer: []
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: NVS reset action queued.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+  /api/v1/devices/heartbeat:
+    post:
+      tags:
+        - Devices
+      operationId: recordAuthenticatedDeviceHeartbeat
+      summary: Record a heartbeat and report pending remote configuration
+      description: |
+        The device is identified only by its bearer token. The server records
+        receipt and checks its process-local pending-action cache.
+      responses:
+        "200":
+          description: A configuration action is pending.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [config]
+                additionalProperties: false
+                properties:
+                  config:
+                    type: boolean
+                    const: true
+        "204":
+          description: Heartbeat accepted and no configuration action is pending.
+        "401":
+          description: Missing, malformed, invalid, or revoked bearer token.
+        "503":
+          description: Authentication storage unavailable.
+  /api/v1/devices/config:
+    get:
+      tags:
+        - Devices
+      operationId: consumeAuthenticatedDeviceConfig
+      summary: Consume the pending remote configuration action
+      description: |
+        The response is one-time delivery. A successful response consumes the
+        persisted and cached action. Only one action is retained per device.
+      responses:
+        "200":
+          description: One pending action.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [brightness]
+                    additionalProperties: false
+                    properties:
+                      brightness:
+                        type: integer
+                        minimum: 0
+                        maximum: 255
+                  - type: object
+                    required: [resetNvs]
+                    additionalProperties: false
+                    properties:
+                      resetNvs:
+                        type: boolean
+                        const: true
+        "204":
+          description: No configuration action is pending.
+        "401":
+          description: Missing, malformed, invalid, or revoked bearer token.
+        "503":
+          description: Configuration storage unavailable.
   /api/v1/devices/{device_id}/heartbeat:
     post:
       tags:
@@ -353,6 +520,10 @@ paths:
                   request_id: "req-opaque-103"
 components:
   securitySchemes:
+    adminBearer:
+      type: http
+      scheme: bearer
+      description: Separate administrative token configured by ADMIN_API_TOKEN.
     deviceBearer:
       type: http
       scheme: bearer

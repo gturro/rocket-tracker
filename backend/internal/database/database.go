@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -33,7 +32,7 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve database path: %w", err)
 		}
-		dsn = (&url.URL{Scheme: "file", Path: absolute}).String()
+		dsn = "file:" + filepath.ToSlash(absolute)
 	}
 	dsn += "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
 
