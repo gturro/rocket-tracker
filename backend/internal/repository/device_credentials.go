@@ -18,7 +18,7 @@ type DeviceCredential struct {
 	RevokedAt sql.NullString
 }
 
-func validDeviceID(id string) bool {
+func ValidDeviceID(id string) bool {
 	if id == "" || len(id) > 96 || strings.TrimSpace(id) != id {
 		return false
 	}
@@ -31,16 +31,26 @@ func validDeviceID(id string) bool {
 }
 
 func (s *Store) RegisterDevice(ctx context.Context, id string) error {
-	if !validDeviceID(id) {
+	return s.CreateDevice(ctx, id, nil)
+}
+
+func (s *Store) CreateDevice(ctx context.Context, id string, displayName *string) error {
+	if !ValidDeviceID(id) {
 		return fmt.Errorf("invalid device ID")
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO devices(id) VALUES (?)`, id)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO devices(id, display_name, created_at, updated_at)
+		VALUES (?, ?, ?, ?)`, id, displayName, now, now)
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: devices.id") {
+		return ErrConflict
+	}
 	return err
 }
 
 // IssueDeviceToken returns the secret only to the caller; only its hash is stored.
 func (s *Store) IssueDeviceToken(ctx context.Context, deviceID string) (int64, string, error) {
-	if !validDeviceID(deviceID) {
+	if !ValidDeviceID(deviceID) {
 		return 0, "", fmt.Errorf("invalid device ID")
 	}
 	var secret [32]byte
@@ -95,7 +105,7 @@ func (s *Store) AuthenticateDeviceToken(ctx context.Context, token string) (stri
 }
 
 func (s *Store) ListDeviceCredentials(ctx context.Context, deviceID string) ([]DeviceCredential, error) {
-	if !validDeviceID(deviceID) {
+	if !ValidDeviceID(deviceID) {
 		return nil, fmt.Errorf("invalid device ID")
 	}
 	var exists int
@@ -121,7 +131,7 @@ func (s *Store) ListDeviceCredentials(ctx context.Context, deviceID string) ([]D
 }
 
 func (s *Store) RevokeDeviceCredential(ctx context.Context, deviceID string, credentialID int64) error {
-	if !validDeviceID(deviceID) || credentialID < 1 {
+	if !ValidDeviceID(deviceID) || credentialID < 1 {
 		return fmt.Errorf("invalid device or credential ID")
 	}
 	result, err := s.db.ExecContext(ctx, `
@@ -142,7 +152,7 @@ func (s *Store) RevokeDeviceCredential(ctx context.Context, deviceID string, cre
 }
 
 func (s *Store) RevokeAllDeviceCredentials(ctx context.Context, deviceID string) (int64, error) {
-	if !validDeviceID(deviceID) {
+	if !ValidDeviceID(deviceID) {
 		return 0, fmt.Errorf("invalid device ID")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

@@ -76,6 +76,76 @@ Set `ADMIN_API_TOKEN` to enable administrative configuration endpoints.
 Other device API operations are denied. MQTT credentials and ACLs are separate
 from HTTP and admin tokens.
 
+## Server enrollment
+
+The enrollment contract is additive and leaves legacy device bearer credentials
+working. Enrollment APIs are disabled unless `ENROLLMENT_ENABLED=true`,
+`BROKER_PROVISIONING_READY=true`, and `ENROLLMENT_ESCROW_KEY` is configured as
+a stable 32-byte value encoded as base64. Keep the readiness flags false until
+dynamic broker provisioning and compatible firmware are available and verified.
+Back up the escrow key with the SQLite database; changing or losing the key
+invalidates pending credential escrow and must be handled as a failed enrollment.
+
+Administrative routes include `POST /api/v1/admin/factory-devices` and
+`GET|POST /api/v1/admin/invitations`; resend and revoke are also available.
+Factory public keys are Ed25519 keys encoded as raw base64url. Customer
+sessions are issued by `POST /api/v1/customer/auth/sign-in`; customer
+credentials are accepted only for the customer role and mutations require an
+exact `Origin` and `X-CSRF-Token`. Session refresh/logout routes are
+`GET /api/v1/customer/auth/session` and `POST
+/api/v1/customer/auth/sign-out`. Enrollment uses
+`/api/v1/enrollment/challenge`, `/start`, `/poll`, and `/ack`; claims use
+`POST /api/v1/customer/claims/status` and `/claims` with a one-time
+enrollment code. Customer devices and actions are scoped to the authenticated
+owner.
+
+Invitation delivery requires `RESEND_API_KEY` and
+`INVITATION_PUBLIC_URL` as an HTTPS origin. `RESEND_FROM` optionally selects
+the verified sender; it defaults to `onboarding@resend.dev`. Set
+`DASHBOARD_PUBLIC_ORIGIN` to the exact dashboard browser origin for customer
+login, invitation acceptance, and mutations. If Resend configuration is absent
+or invalid, invitation routes are unavailable; a failed Resend send is not
+reported as a successful invitation.
+
+The same admin token protects these device-management routes. The dashboard
+proxies only listing, renaming, and supported actions; manual registration,
+deletion, and credential management remain backend-only:
+
+- `GET /api/v1/admin/devices` — returns the device array, including nullable
+  display name and heartbeat timestamp.
+- `POST /api/v1/admin/devices` — registers `{"id":"...","display_name":null}`
+  or a nonempty display name; registration does not issue a credential.
+- `PATCH /api/v1/admin/devices?device_id=...` — changes or clears
+  `display_name`; names are trimmed, at most 120 UTF-8 bytes, and cannot
+  contain control characters.
+- `DELETE /api/v1/admin/devices?device_id=...` — deletes the device,
+  credentials, heartbeat record, and pending action.
+- `GET` and `POST /api/v1/admin/credentials?device_id=...` — list credential
+  metadata or issue an additional credential. Only the issue response
+  contains the one-time token; metadata never includes token hashes.
+- `DELETE /api/v1/admin/credentials?device_id=...&credential_id=...` and
+  `POST /api/v1/admin/credentials/revoke-all?device_id=...` — revoke active
+  credentials.
+- `PUT /api/v1/admin/devices/brightness?device_id=...` and
+  `POST /api/v1/admin/devices/reset-nvs?device_id=...` — queue actions using
+  query-based IDs so Unicode and URL-special characters cannot change the
+  target device.
+
+Customer ownership transfer revokes the prior owner's device and broker
+credentials and removes pending actions. Factory reset removes runtime
+credentials and Wi-Fi while retaining the factory identity; a new customer
+claim is required afterward. The customer reset route is disabled until
+enrollment readiness is enabled.
+
+Device IDs retain the registration constraints: 1–96 UTF-8 bytes, no leading
+or trailing whitespace, and no control characters. Duplicate registration
+returns `409`; malformed values return `400`; unknown devices or inactive
+credentials return `404`. Admin responses use `Cache-Control: no-store`.
+Deletion is serialized with action publication and consumption and evicts the
+process-local action cache only after its database transaction commits. Run a
+single API instance per shared database/action queue; horizontal API instances
+are unsupported until action-cache coordination is shared across instances.
+
 ## Firmware
 
 Install PlatformIO, copy `firmware/example/config.example.h` to

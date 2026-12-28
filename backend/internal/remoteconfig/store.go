@@ -121,11 +121,23 @@ func (s *Store) SetResetNVS(ctx context.Context, deviceID string) error {
 	return s.Publish(ctx, deviceID, json.RawMessage(`{"resetNvs":true}`))
 }
 
+func (s *Store) CreateDevice(ctx context.Context, deviceID string, displayName *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := repository.New(s.db).CreateDevice(ctx, deviceID, displayName); err != nil {
+		return err
+	}
+	delete(s.pending, deviceID)
+	return nil
+}
+
 func (s *Store) Publish(ctx context.Context, deviceID string, payload json.RawMessage) error {
 	normalized, err := ParsePayload(payload)
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var exists int
 	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM devices WHERE id = ?`, deviceID).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -144,10 +156,68 @@ func (s *Store) Publish(ctx context.Context, deviceID string, payload json.RawMe
 		deviceID, string(normalized), now, now); err != nil {
 		return err
 	}
-
-	s.mu.Lock()
 	s.pending[deviceID] = normalized
-	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) PublishOwned(ctx context.Context, userID, deviceID string, payload json.RawMessage) error {
+	normalized, err := ParsePayload(payload)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM devices d
+		JOIN device_ownership o ON o.device_id=d.id
+		WHERE d.id=? AND o.owner_user_id=?`, deviceID, userID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at)
+		VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at`,
+		deviceID, string(normalized), now, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.pending[deviceID] = normalized
+	return nil
+}
+
+func (s *Store) DeleteDevice(ctx context.Context, deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, deviceID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return repository.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	delete(s.pending, deviceID)
 	return nil
 }
 
@@ -171,11 +241,36 @@ func (s *Store) Consume(ctx context.Context, deviceID string) (json.RawMessage, 
 	if !ok {
 		return nil, false, nil
 	}
-	if _, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	var persisted string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT payload FROM pending_device_actions WHERE device_id = ?`, deviceID).Scan(&persisted); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			delete(s.pending, deviceID)
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	current, err := ParsePayload([]byte(persisted))
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM pending_device_actions WHERE device_id = ?`, deviceID); err != nil {
 		return nil, false, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
 	delete(s.pending, deviceID)
+	if !bytes.Equal(payload, current) {
+		payload = current
+	}
 	return append(json.RawMessage(nil), payload...), true, nil
 }
 

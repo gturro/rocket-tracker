@@ -142,3 +142,34 @@ func TestConcurrentConsume(t *testing.T) {
 		t.Fatalf("delivered %d payloads, want 1", delivered)
 	}
 }
+
+func TestConsumeDoesNotDeliverActionAfterOutOfBandDeleteAndRecreate(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := repository.New(db)
+	if err := repo.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	actions := NewStore(db)
+	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	payload, ok, err := actions.Consume(ctx, "device-a")
+	if err != nil || ok || len(payload) != 0 {
+		t.Fatalf("consumed stale action %s, ok=%v err=%v", payload, ok, err)
+	}
+	if actions.Pending("device-a") {
+		t.Fatal("stale action remained in cache after consume")
+	}
+}
