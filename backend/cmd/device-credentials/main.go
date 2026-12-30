@@ -2,19 +2,50 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"strconv"
 
+	"github.com/google/uuid"
 	"github.com/gturro/rocket-tracker/backend/internal/database"
 	"github.com/gturro/rocket-tracker/backend/internal/repository"
 )
 
+// provisionFactory registers a new factory identity. Only the public key is
+// stored, so the printed private key cannot be recovered later.
+func provisionFactory(ctx context.Context, store *repository.Store, out io.Writer) error {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate factory key: %w", err)
+	}
+	factoryID := uuid.NewString()
+	deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, publicKey)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "factory_id: %s\ndevice_id: %s\npublic_key: %s\nprivate_key: %s\n",
+		factoryID, deviceID,
+		base64.RawURLEncoding.EncodeToString(publicKey),
+		base64.RawURLEncoding.EncodeToString(privateKey)); err != nil {
+		if revokeErr := store.RevokeFactoryDevice(ctx, factoryID); revokeErr != nil {
+			return fmt.Errorf("key output failed and factory revocation failed: %w", revokeErr)
+		}
+		return fmt.Errorf("key output failed; factory identity revoked: %w", err)
+	}
+	return nil
+}
+
 func run(ctx context.Context, store *repository.Store, args []string, out io.Writer) error {
+	if len(args) == 1 && args[0] == "factory-provision" {
+		return provisionFactory(ctx, store, out)
+	}
 	if len(args) < 2 {
-		return fmt.Errorf("usage: device-credentials register|issue|list|revoke-all DEVICE_ID, or revoke DEVICE_ID CREDENTIAL_ID")
+		return fmt.Errorf("usage: device-credentials factory-provision, register|issue|list|revoke-all DEVICE_ID, or revoke DEVICE_ID CREDENTIAL_ID")
 	}
 	command, deviceID := args[0], args[1]
 	switch command {

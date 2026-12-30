@@ -60,6 +60,19 @@ docker compose exec -T api ./device-credentials revoke device-1 CREDENTIAL_ID
 docker compose exec -T api ./device-credentials revoke-all device-1
 ```
 
+To provision a manufactured unit for enrollment, run:
+
+```sh
+docker compose exec -T api ./device-credentials factory-provision
+```
+
+It generates a UUID `factory_id` and an Ed25519 key pair, registers the public
+key, and prints `factory_id`, `device_id`, `public_key` and `private_key` (keys
+are unpadded base64url). No separate `POST /api/v1/admin/factory-devices` call
+is needed. The private key is the 64-byte Go form (32-byte seed followed by the
+public key). It is printed only once and never stored by the server: write it to
+that unit's protected storage and keep it out of logs and source control.
+
 `issue` prints its token once, only to stdout. Configure the registered ID as
 `API_DEVICE_ID` and provision its token privately as `API_DEVICE_TOKEN`; do not
 pass the token in command arguments, record it in logs,
