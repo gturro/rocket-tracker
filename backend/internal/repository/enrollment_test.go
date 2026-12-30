@@ -6,8 +6,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/gturro/rocket-tracker/backend/internal/database"
 )
@@ -150,6 +153,231 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	}
 }
 
+func TestFactoryRevocationQueuesBrokerDisable(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := New(db)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceID, err := store.RegisterFactoryDevice(ctx, "factory-revoke", elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx, `INSERT INTO broker_credentials
+		(device_id,username,password_hash,state,created_at,sync_generation,synced_generation)
+		VALUES(?,?,zeroblob(32),'active',?,1,1)`, deviceID, "mqtt-device", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeFactoryDevice(ctx, "factory-revoke"); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var generation, synced int64
+	if err := db.QueryRowContext(ctx, `SELECT state,sync_generation,synced_generation
+		FROM broker_credentials WHERE device_id=?`, deviceID).Scan(&state, &generation, &synced); err != nil {
+		t.Fatal(err)
+	}
+	if state != "revoked" || generation <= synced {
+		t.Fatalf("factory revocation not queued: state=%s generation=%d synced=%d", state, generation, synced)
+	}
+}
+
+func TestExpiredPendingEnrollmentQueuesBrokerDisable(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := New(db)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factoryID = "factory-expire"
+	if _, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y)); err != nil {
+		t.Fatal(err)
+	}
+	challengeID, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	enrollment, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "2", verifier,
+		signEnrollment(t, key, factoryID, challengeID, nonce, verifier))
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.CreateAdminOrCustomer(ctx, "expiry@example.com", "password-at-least-twelve", "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimEnrollment(ctx, enrollment.Code, user.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	deliveryStatus, delivery, err := store.PollEnrollment(ctx, enrollment.EnrollmentID, verifier)
+	if err != nil || delivery == nil || deliveryStatus.State != "credentials_pending" {
+		t.Fatalf("pending poll: status=%+v delivery=%+v err=%v", deliveryStatus, delivery, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enrollments SET expires_at='2000-01-01T00:00:00Z' WHERE id=?`, enrollment.EnrollmentID); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := store.ExpirePendingEnrollments(ctx)
+	if err != nil || expired != 1 {
+		t.Fatalf("expire enrollment: count=%d err=%v", expired, err)
+	}
+	var state string
+	var generation, synced int64
+	if err := db.QueryRowContext(ctx, `SELECT c.state,c.sync_generation,c.synced_generation
+		FROM broker_credentials c JOIN enrollments e ON e.credential_id=c.id WHERE e.id=?`,
+		enrollment.EnrollmentID).Scan(&state, &generation, &synced); err != nil {
+		t.Fatal(err)
+	}
+	if state != "revoked" || generation <= synced {
+		t.Fatalf("expired broker credential not queued: state=%s generation=%d synced=%d", state, generation, synced)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired enrollment API credential remained active: %v", err)
+	}
+}
+
+func TestCancelPendingEnrollment(t *testing.T) {
+	for _, stage := range []string{"pending", "claimed", "credentials_pending", "active"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+			db, err := database.Open(ctx, ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := New(db)
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const factoryID = "cancel-test"
+			deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := func(verifier string) *EnrollmentStatus {
+				t.Helper()
+				challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				status, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier,
+					signEnrollment(t, key, factoryID, challenge, nonce, verifier))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return status
+			}
+			verifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			enrollment := start(verifier)
+			var delivery *CredentialDelivery
+			if stage != "pending" {
+				user, err := store.CreateAdminOrCustomer(ctx, "cancel@example.com", "password-at-least-twelve", "customer")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.ClaimEnrollment(ctx, enrollment.Code, user.ID, false); err != nil {
+					t.Fatal(err)
+				}
+				if stage != "claimed" {
+					if stage == "credentials_pending" {
+						now := time.Now().UTC().Format(time.RFC3339Nano)
+						if _, err := db.ExecContext(ctx, `INSERT INTO broker_credentials(device_id,username,password_hash,state,created_at)
+							VALUES(?,'existing-active',zeroblob(32),'active',?)`, deviceID, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					_, delivery, err = store.PollEnrollment(ctx, enrollment.EnrollmentID, verifier)
+					if err != nil || delivery == nil {
+						t.Fatalf("poll: delivery=%+v err=%v", delivery, err)
+					}
+					if stage == "active" {
+						if _, err := store.AcknowledgeEnrollment(ctx, enrollment.EnrollmentID, verifier, delivery.API.Token); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			err = store.CancelPendingEnrollment(ctx, deviceID)
+			if stage == "active" {
+				if !errors.Is(err, ErrNotFound) {
+					t.Fatalf("cancel active: %v", err)
+				}
+				if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != nil {
+					t.Fatalf("active credential affected: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CancelPendingEnrollment(ctx, deviceID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("repeat cancel: %v", err)
+			}
+			if _, _, err := store.PollEnrollment(ctx, enrollment.EnrollmentID, verifier); !errors.Is(err, ErrConflict) {
+				t.Fatalf("cancelled poll: %v", err)
+			}
+			if _, err := store.LookupEnrollmentClaim(ctx, enrollment.Code); !errors.Is(err, ErrConflict) {
+				t.Fatalf("cancelled code: %v", err)
+			}
+			challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier,
+				signEnrollment(t, key, factoryID, challenge, nonce, verifier)); delivery == nil && !errors.Is(err, ErrEnrollmentExpired) {
+				t.Fatalf("cancelled verifier retry: %v", err)
+			} else if delivery != nil && !errors.Is(err, ErrBrokerSyncPending) {
+				t.Fatalf("retry before broker revocation: %v", err)
+			}
+			if delivery != nil {
+				if _, err := store.AcknowledgeEnrollment(ctx, enrollment.EnrollmentID, verifier, delivery.API.Token); !errors.Is(err, ErrEnrollmentExpired) {
+					t.Fatalf("cancelled acknowledgment: %v", err)
+				}
+				var state string
+				var generation, synced int64
+				if err := db.QueryRowContext(ctx, `SELECT state,sync_generation,synced_generation FROM broker_credentials WHERE username=?`, delivery.MQTT.Username).
+					Scan(&state, &generation, &synced); err != nil || state != "revoked" || generation <= synced {
+					t.Fatalf("broker revocation: state=%s generation=%d synced=%d err=%v", state, generation, synced, err)
+				}
+				var revoked, escrowCleared, existingActive bool
+				tokenHash := hashBytes([]byte(delivery.API.Token))
+				if err := db.QueryRowContext(ctx, `SELECT revoked_at IS NOT NULL FROM device_credentials WHERE token_hash=?`, tokenHash[:]).Scan(&revoked); err != nil || !revoked {
+					t.Fatalf("API credential revocation: revoked=%v err=%v", revoked, err)
+				}
+				if err := db.QueryRowContext(ctx, `SELECT escrow_ciphertext IS NULL AND escrow_nonce IS NULL AND ack_token_hash IS NULL FROM enrollments WHERE id=?`,
+					enrollment.EnrollmentID).Scan(&escrowCleared); err != nil || !escrowCleared {
+					t.Fatalf("escrow cleanup: cleared=%v err=%v", escrowCleared, err)
+				}
+				if err := db.QueryRowContext(ctx, `SELECT state='active' FROM broker_credentials WHERE username='existing-active'`).Scan(&existingActive); err != nil || !existingActive {
+					t.Fatalf("existing broker credential: active=%v err=%v", existingActive, err)
+				}
+				syncRevokedBrokerCredentials(t, ctx, db, store, deviceID)
+			}
+			newVerifierBytes := make([]byte, 32)
+			newVerifierBytes[0] = 1
+			next := start(base64.RawURLEncoding.EncodeToString(newVerifierBytes))
+			if next.EnrollmentID == enrollment.EnrollmentID || next.State != "pending" {
+				t.Fatalf("new enrollment: %+v", next)
+			}
+		})
+	}
+}
+
 func signEnrollment(t *testing.T, key *ecdsa.PrivateKey, factoryID, challengeID, nonce, verifier string) []byte {
 	t.Helper()
 	message := []byte("enrollment-v2\n" + factoryID + "\n" + challengeID + "\n" + nonce + "\nenroll\n2\n" + verifier)
@@ -227,7 +455,7 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	if err != nil || lookup.ExistingOwner || lookup.RequiresConfirmation {
 		t.Fatalf("new claim lookup: %+v, %v", lookup, err)
 	}
-	if _, err := store.AcknowledgeEnrollment(ctx, one.EnrollmentID, verifierOne, oldDelivery.API.Token); err != ErrConflict {
+	if _, err := store.AcknowledgeEnrollment(ctx, one.EnrollmentID, verifierOne, oldDelivery.API.Token); err != ErrEnrollmentExpired {
 		t.Fatalf("superseded acknowledgment: %v", err)
 	}
 	var oldRevoked bool
@@ -236,6 +464,10 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 		oldHash[:]).Scan(&oldRevoked); err != nil || !oldRevoked {
 		t.Fatalf("old credential not revoked: %v, %v", oldRevoked, err)
 	}
+	if _, err := store.ClaimEnrollment(ctx, two.Code, second.ID, false); err != ErrBrokerSyncPending {
+		t.Fatalf("claim before broker revocation: %v", err)
+	}
+	syncRevokedBrokerCredentials(t, ctx, db, store, deviceID)
 	if _, err := store.ClaimEnrollment(ctx, two.Code, second.ID, false); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +500,7 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 		t.Fatalf("release retry: %q, %v", retry, err)
 	}
 	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
-		t.Fatalf("pending release allowed claim: %v", err)
+		t.Fatalf("owned device allowed claim: %v", err)
 	}
 	challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
 	if err != nil {
@@ -299,6 +531,10 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	if err := ack(releaseID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
+		t.Fatalf("revoked enrollment allowed claim before broker revocation confirmation: %v", err)
+	}
+	syncRevokedBrokerCredentials(t, ctx, db, store, deviceID)
 	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != ErrNotFound {
 		t.Fatalf("released credential still active: %v", err)
 	}
@@ -321,6 +557,37 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	}
 	if _, err := store.AuthenticateDeviceToken(ctx, nextDelivery.API.Token); err != nil {
 		t.Fatalf("old acknowledgment revoked new owner: %v", err)
+	}
+}
+
+func syncRevokedBrokerCredentials(t *testing.T, ctx context.Context, db *sql.DB, store *Store, deviceID string) {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, `SELECT id,sync_generation FROM broker_credentials
+		WHERE device_id=? AND state='revoked' AND sync_generation>synced_generation`, deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type operation struct{ id, generation int64 }
+	var operations []operation
+	for rows.Next() {
+		var item operation
+		if err := rows.Scan(&item.id, &item.generation); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		operations = append(operations, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range operations {
+		if err := store.MarkBrokerSyncApplied(ctx, item.id, item.generation); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

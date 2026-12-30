@@ -83,7 +83,7 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 	if err != nil {
 		return err
 	}
-	if revoked.Valid || consumed.Valid || !expiry.After(time.Now()) {
+	if revoked.Valid || !expiry.After(time.Now()) {
 		return ErrConflict
 	}
 	x, y := elliptic.Unmarshal(elliptic.P256(), publicKey)
@@ -91,6 +91,12 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 	if x == nil || len(signature) != 64 || !ecdsa.Verify(&ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, digest[:],
 		new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:])) {
 		return ErrNotFound
+	}
+	if consumed.Valid {
+		if completed.Valid {
+			return tx.Commit()
+		}
+		return ErrConflict
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := tx.ExecContext(ctx, `UPDATE enrollment_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL`, now, challengeID)
@@ -116,14 +122,20 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 		if n != 1 {
 			return ErrConflict
 		}
-		for _, query := range []string{
-			`UPDATE device_credentials SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL`,
-			`UPDATE broker_credentials SET state='revoked',revoked_at=? WHERE device_id=? AND state!='revoked'`,
-			`UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,escrow_nonce=NULL,ack_token_hash=NULL,updated_at=? WHERE stable_device_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
-		} {
-			if _, err := tx.ExecContext(ctx, query, now, deviceID); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at=?
+			WHERE device_id=? AND revoked_at IS NULL`, now, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=?,
+			sync_generation=sync_generation+1,sync_next_attempt_at=?,sync_error=NULL
+			WHERE device_id=? AND state!='revoked'`, now, now, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,
+			escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
+			WHERE stable_device_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
+			now, deviceID); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_device_actions WHERE device_id=?`, deviceID); err != nil {
 			return err

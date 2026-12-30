@@ -18,9 +18,10 @@ trajectory features are planned simulations, not live rocket data.
 
 ## Run with Docker Compose
 
-You will need Docker and Docker Compose. Create a local `.env` file with the
-MQTT settings `MQTT_BROKER`, `MQTT_USERNAME`, and `MQTT_PASSWORD`, then start
-the services:
+You will need Docker and Docker Compose. Follow the
+[Dynamic Security bootstrap and migration](docs/02-architecture/deployment.md#dynamic-security-bootstrap-and-migration)
+steps before starting the services. Keep the local `.env` private; it contains
+the broker-management and service MQTT secrets.
 
 ```sh
 docker compose up --build
@@ -82,7 +83,8 @@ The enrollment contract is additive and leaves legacy device bearer credentials
 working. Enrollment APIs are disabled unless `ENROLLMENT_ENABLED=true`,
 `BROKER_PROVISIONING_READY=true`, and `ENROLLMENT_ESCROW_KEY` is configured as
 a stable 32-byte value encoded as base64. Keep the readiness flags false until
-dynamic broker provisioning and compatible firmware are available and verified.
+the Dynamic Security plugin is bootstrapped, broker provisioning is verified,
+and compatible firmware is available.
 Back up the escrow key with the SQLite database; changing or losing the key
 invalidates pending credential escrow and must be handled as a failed enrollment.
 
@@ -120,6 +122,13 @@ Claims do not establish ownership until the device acknowledges its
 credentials. A new enrollment with a new verifier supersedes any incomplete
 enrollment and revokes its pending credentials. An acknowledged device cannot
 be claimed by another customer until its owner completes release.
+
+An administrator can expire an incomplete enrollment immediately with
+`POST /api/v1/admin/devices/enrollment/cancel?device_id=...` (empty body).
+The device receives HTTP 410 on its next poll or acknowledgment and must start
+again with a new verifier. Pending broker credentials are revoked asynchronously;
+starting again may temporarily return a broker synchronization conflict.
+Active enrollments and ownership are not affected.
 
 Release requires compatible firmware and is disabled by default; set
 `DEVICE_RELEASE_ENABLED=true` only after deploying firmware implementing this

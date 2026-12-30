@@ -108,6 +108,8 @@ func (a *api) enrollmentStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusGone, "enrollment expired")
 	case errors.Is(err, repository.ErrConflict):
 		writeError(w, http.StatusConflict, "enrollment conflict")
+	case errors.Is(err, repository.ErrBrokerSyncPending):
+		writeError(w, http.StatusConflict, "broker synchronization pending")
 	case err != nil:
 		writeError(w, http.StatusBadRequest, "invalid enrollment")
 	default:
@@ -148,6 +150,10 @@ func (a *api) enrollmentPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Retry-After", "5")
 	if delivery != nil {
+		if err := a.broker.WaitForEnrollment(r.Context(), status.EnrollmentID, "pending"); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker credentials are not ready")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"state": status.State, "poll_interval_seconds": 5, "api": delivery.API, "mqtt": delivery.MQTT, "device_id": delivery.DeviceID})
 		return
 	}
@@ -170,6 +176,10 @@ func (a *api) enrollmentAck(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusBadRequest, "invalid acknowledgment")
 	default:
+		if err := a.broker.WaitForEnrollment(r.Context(), req.EnrollmentID, "active"); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker activation is pending")
+			return
+		}
 		writeJSON(w, http.StatusOK, status)
 	}
 }
@@ -199,6 +209,10 @@ func (a *api) deviceReleaseAck(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "release unavailable")
 	default:
+		if err := a.broker.WaitForReleaseRevocation(r.Context(), req.ReleaseID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker revocation is pending")
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -371,6 +385,8 @@ func (a *api) customerClaim(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "code not found")
 	case errors.Is(err, repository.ErrConflict):
 		writeError(w, http.StatusConflict, "claim conflict")
+	case errors.Is(err, repository.ErrBrokerSyncPending):
+		writeError(w, http.StatusConflict, "broker synchronization pending")
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "claim unavailable")
 	default:

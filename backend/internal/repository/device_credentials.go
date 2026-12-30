@@ -138,10 +138,16 @@ func (s *Store) RevokeDeviceCredential(ctx context.Context, deviceID string, cre
 	if !ValidDeviceID(deviceID) || credentialID < 1 {
 		return fmt.Errorf("invalid device or credential ID")
 	}
-	result, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx, `
 		UPDATE device_credentials SET revoked_at = ?
 		WHERE device_id = ? AND id = ? AND revoked_at IS NULL`,
-		time.Now().UTC().Format(time.RFC3339Nano), deviceID, credentialID)
+		now, deviceID, credentialID)
 	if err != nil {
 		return err
 	}
@@ -152,7 +158,16 @@ func (s *Store) RevokeDeviceCredential(ctx context.Context, deviceID string, cre
 	if count == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,
+		escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
+		WHERE credential_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
+		now, credentialID); err != nil {
+		return err
+	}
+	if err := revokeBrokerCredentialsForDevice(ctx, tx, deviceID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RevokeAllDeviceCredentials(ctx context.Context, deviceID string) (int64, error) {
@@ -168,11 +183,21 @@ func (s *Store) RevokeAllDeviceCredentials(ctx context.Context, deviceID string)
 	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM devices WHERE id = ?`, deviceID).Scan(&exists); err != nil {
 		return 0, notFound(err)
 	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := tx.ExecContext(ctx, `
 		UPDATE device_credentials SET revoked_at = ?
 		WHERE device_id = ? AND revoked_at IS NULL`,
-		time.Now().UTC().Format(time.RFC3339Nano), deviceID)
+		now, deviceID)
 	if err != nil {
+		return 0, err
+	}
+	if err := revokeBrokerCredentialsForDevice(ctx, tx, deviceID, now); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,
+		escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
+		WHERE stable_device_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
+		now, deviceID); err != nil {
 		return 0, err
 	}
 	count, err := result.RowsAffected()

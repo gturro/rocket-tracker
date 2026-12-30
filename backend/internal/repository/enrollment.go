@@ -29,6 +29,7 @@ const (
 )
 
 var ErrEnrollmentExpired = errors.New("enrollment expired")
+var ErrBrokerSyncPending = errors.New("broker credential synchronization pending")
 
 type FactoryDevice struct {
 	FactoryID      string         `json:"factory_id"`
@@ -140,16 +141,43 @@ func (s *Store) RegisterFactoryDevice(ctx context.Context, factoryID string, pub
 }
 
 func (s *Store) RevokeFactoryDevice(ctx context.Context, factoryID string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	result, err := s.db.ExecContext(ctx, `UPDATE factory_devices SET revoked_at=?, updated_at=? WHERE factory_id=? AND revoked_at IS NULL`, now, now, factoryID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, _ := result.RowsAffected()
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx, `UPDATE factory_devices SET revoked_at=?, updated_at=? WHERE factory_id=? AND revoked_at IS NULL`, now, now, factoryID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	var deviceID string
+	if err := tx.QueryRowContext(ctx, `SELECT stable_device_id FROM factory_devices WHERE factory_id=?`, factoryID).Scan(&deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at=?
+		WHERE device_id=? AND revoked_at IS NULL`, now, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=?,
+		sync_generation=sync_generation+1,sync_next_attempt_at=?,sync_error=NULL
+		WHERE device_id=? AND state!='revoked'`, now, now, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,
+		escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
+		WHERE stable_device_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
+		now, deviceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateEnrollmentChallenge(ctx context.Context, factoryID string) (id, nonce string, err error) {
@@ -229,6 +257,17 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 		return nil, err
 	}
 	defer tx.Rollback()
+	var stableDeviceID string
+	if err := tx.QueryRowContext(ctx, `SELECT stable_device_id FROM factory_devices WHERE factory_id=?`, factoryID).Scan(&stableDeviceID); err != nil {
+		return nil, notFound(err)
+	}
+	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableDeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRevocation {
+		return nil, ErrBrokerSyncPending
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE enrollment_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL`, time.Now().UTC().Format(time.RFC3339Nano), challengeID)
 	if err != nil {
 		return nil, err
@@ -273,8 +312,10 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 		WHERE factory_id=? AND state IN ('claimed','credentials_pending'))`, nowText, factoryID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=?
-		WHERE device_id=(SELECT stable_device_id FROM factory_devices WHERE factory_id=?) AND state='pending'`, nowText, factoryID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=?,
+		sync_generation=sync_generation+1,sync_next_attempt_at=?,sync_error=NULL
+		WHERE device_id=(SELECT stable_device_id FROM factory_devices WHERE factory_id=?) AND state='pending'`,
+		nowText, nowText, factoryID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='expired',escrow_ciphertext=NULL,escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
@@ -343,6 +384,9 @@ func (s *Store) LookupEnrollmentClaim(ctx context.Context, code string) (*Enroll
 	if err != nil {
 		return nil, notFound(err)
 	}
+	if state == "expired" {
+		return nil, ErrConflict
+	}
 	expiry, err := time.Parse(time.RFC3339Nano, expires)
 	if err != nil || expiry.Before(time.Now()) {
 		return nil, ErrConflict
@@ -385,6 +429,13 @@ func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, _ bool
 	if owned {
 		return nil, ErrConflict
 	}
+	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRevocation {
+		return nil, ErrBrokerSyncPending
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `UPDATE enrollments SET owner_user_id=?,state='claimed',claimed_at=?,updated_at=? WHERE id=? AND state='pending'`,
 		userID, now, now, id)
@@ -420,11 +471,17 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 	if err != nil {
 		return nil, nil, notFound(err)
 	}
+	if state == "expired" {
+		return nil, nil, ErrConflict
+	}
 	expiry, err := time.Parse(time.RFC3339Nano, expires)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid enrollment expiry: %w", err)
 	}
 	if expiry.Before(time.Now()) {
+		if _, err := s.ExpirePendingEnrollments(ctx); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, ErrConflict
 	}
 	if state == "pending" {
@@ -458,15 +515,16 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 		mqttPassword := encodeToken(mqttPasswordBytes)
 		mqttUsername := "device-" + uuid.NewString()
 		mqttHash := hashBytes([]byte(mqttPassword))
-		if _, err := tx.ExecContext(ctx, `INSERT INTO broker_credentials(device_id,username,password_hash,state,created_at) VALUES(?,?,?,?,?)`,
-			stableID, mqttUsername, mqttHash[:], "pending", now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO broker_credentials(device_id,username,password_hash,state,created_at,
+			sync_generation,sync_next_attempt_at) VALUES(?,?,?,?,?,1,?)`,
+			stableID, mqttUsername, mqttHash[:], "pending", now, now); err != nil {
 			return nil, nil, err
 		}
 		delivery := CredentialDelivery{DeviceID: stableID}
 		delivery.API.Token = apiToken
 		delivery.MQTT.Username = mqttUsername
 		delivery.MQTT.Password = mqttPassword
-		delivery.MQTT.SubscribeTopic = "launch/status"
+		delivery.MQTT.SubscribeTopic = "launch/status/"
 		plain, err := json.Marshal(delivery)
 		if err != nil {
 			return nil, nil, err
@@ -534,6 +592,9 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 	if err != nil {
 		return nil, notFound(err)
 	}
+	if state == "expired" {
+		return nil, ErrEnrollmentExpired
+	}
 	if (state != "credentials_pending" && state != "active") || !credentialID.Valid {
 		return nil, ErrConflict
 	}
@@ -570,7 +631,9 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 	if n != 1 {
 		return nil, ErrConflict
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='active' WHERE device_id=(SELECT stable_device_id FROM enrollments WHERE id=?) AND state='pending'`, enrollmentID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='active',
+		sync_generation=sync_generation+1,sync_next_attempt_at=?,sync_error=NULL
+		WHERE id=? AND state='pending'`, now, credentialID.Int64); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='active',escrow_ciphertext=NULL,escrow_nonce=NULL,ack_token_hash=NULL,updated_at=? WHERE id=? AND state='credentials_pending'`, now, enrollmentID); err != nil {

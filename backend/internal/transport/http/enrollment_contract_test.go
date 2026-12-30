@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gturro/rocket-tracker/backend/internal/database"
@@ -28,8 +30,9 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	handler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", nil, true)
-	post := func(path string, body any, admin bool, want int, result any) {
+	broker := &acceptingBrokerLifecycle{}
+	handler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", nil, true, broker)
+	post := func(path string, body any, admin bool, want int, result any) *httptest.ResponseRecorder {
 		t.Helper()
 		data, err := json.Marshal(body)
 		if err != nil {
@@ -49,6 +52,7 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		return response
 	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -124,12 +128,21 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 			SubscribeTopic string `json:"subscribe_topic"`
 		} `json:"mqtt"`
 	}
+	broker.failPending = true
+	for range 2 {
+		blockedDelivery := post("/api/v1/enrollment/poll", pollRequest, false, http.StatusServiceUnavailable, nil)
+		if strings.Contains(blockedDelivery.Body.String(), "token") || strings.Contains(blockedDelivery.Body.String(), "password") {
+			t.Fatalf("poll disclosed credentials before broker provisioning: %s", blockedDelivery.Body)
+		}
+	}
+	broker.failPending = false
 	post("/api/v1/enrollment/poll", pollRequest, false, http.StatusOK, &delivery)
 	if delivery.State != "credentials_pending" || delivery.DeviceID == "" || delivery.API.Token == "" ||
-		delivery.MQTT.SubscribeTopic != "launch/status" ||
+		delivery.MQTT.SubscribeTopic != "launch/status/#" ||
 		delivery.MQTT.Username == "" || delivery.MQTT.Password == "" {
 		t.Fatalf("invalid credential delivery: %+v", delivery)
 	}
+
 	var retryDelivery struct {
 		API struct {
 			Token string `json:"token"`
@@ -190,6 +203,7 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 			t.Fatalf("release config: %d %s", response.Code, response.Body)
 		}
 	}
+
 	post("/api/v1/enrollment/challenge", map[string]string{"factory_id": factoryID}, false, http.StatusCreated, &challenge)
 	digest = sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + release.ID + "\n" + challenge.ID + "\n" + challenge.Nonce))
 	r, s, err = ecdsa.Sign(rand.Reader, key, digest[:])
@@ -210,3 +224,83 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 		t.Fatalf("released credential: %d %s", response.Code, response.Body)
 	}
 }
+
+type acceptingBrokerLifecycle struct {
+	failPending bool
+}
+
+func TestAdminCancelEnrollmentHTTP(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factoryID = "http-cancel"
+	deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	digest := sha256.Sum256([]byte("enrollment-v2\n" + factoryID + "\n" + challenge + "\n" + nonce + "\nenroll\n2\n" + verifier))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := make([]byte, 64)
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	enrollment, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier, signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newRouterWithDependencies(db, nil, nil, "admin-secret", nil, true, &acceptingBrokerLifecycle{})
+	cancel := func(path, token, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != want {
+			t.Fatalf("cancel: got %d want %d: %s", response.Code, want, response.Body)
+		}
+	}
+	path := "/api/v1/admin/devices/enrollment/cancel?device_id=" + deviceID
+	cancel(path, "", "", http.StatusUnauthorized)
+	cancel("/api/v1/admin/devices/enrollment/cancel", "admin-secret", "", http.StatusBadRequest)
+	cancel(path, "admin-secret", "{}", http.StatusBadRequest)
+	cancel(path, "admin-secret", "", http.StatusNoContent)
+	cancel(path, "admin-secret", "", http.StatusNotFound)
+	body, err := json.Marshal(map[string]string{"enrollment_id": enrollment.EnrollmentID, "verifier": verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/enrollment/poll", bytes.NewReader(body)))
+	if response.Code != http.StatusGone {
+		t.Fatalf("poll after cancellation: %d %s", response.Code, response.Body)
+	}
+}
+
+func (b *acceptingBrokerLifecycle) WaitForEnrollment(_ context.Context, _, state string) error {
+	if state == "pending" && b.failPending {
+		return errors.New("simulated broker outage")
+	}
+	return nil
+}
+
+func (*acceptingBrokerLifecycle) WaitForDeviceRevocation(context.Context, string) error  { return nil }
+func (*acceptingBrokerLifecycle) WaitForReleaseRevocation(context.Context, string) error { return nil }
+func (*acceptingBrokerLifecycle) RevokeDevice(context.Context, string) error             { return nil }

@@ -16,14 +16,23 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/gturro/rocket-tracker/backend/internal/brokerprovisioning"
 	"github.com/gturro/rocket-tracker/backend/internal/remoteconfig"
 	"github.com/gturro/rocket-tracker/backend/internal/repository"
 )
+
+type brokerLifecycle interface {
+	WaitForEnrollment(context.Context, string, string) error
+	WaitForDeviceRevocation(context.Context, string) error
+	WaitForReleaseRevocation(context.Context, string) error
+	RevokeDevice(context.Context, string) error
+}
 
 type api struct {
 	store             *repository.Store
 	ota               *OTAStore
 	actions           *remoteconfig.Store
+	broker            brokerLifecycle
 	adminToken        string
 	invitationMailer  invitationMailer
 	enrollmentEnabled bool
@@ -47,7 +56,11 @@ func NewRouterWithActions(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store
 	if len(adminToken) > 0 {
 		token = adminToken[0]
 	}
-	return newRouterWithDependencies(db, ota, actions, token, newResendInvitationMailer(), enrollmentRuntimeReady())
+	return newRouterWithDependencies(db, ota, actions, token, newResendInvitationMailer(), enrollmentRuntimeReady(), nil)
+}
+
+func NewRouterWithBroker(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store, token string, broker *brokerprovisioning.Service) http.Handler {
+	return newRouterWithDependencies(db, ota, actions, token, newResendInvitationMailer(), enrollmentRuntimeReady(), broker)
 }
 
 func enrollmentRuntimeReady() bool {
@@ -62,10 +75,10 @@ func enrollmentRuntimeReady() bool {
 	return err == nil && len(decoded) == 32
 }
 
-func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store, token string, mailer invitationMailer, enrollmentEnabled bool) http.Handler {
+func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store, token string, mailer invitationMailer, enrollmentEnabled bool, broker brokerLifecycle) http.Handler {
 	a := &api{
-		store: repository.New(db), ota: ota, actions: actions, adminToken: token,
-		invitationMailer: mailer, enrollmentEnabled: enrollmentEnabled,
+		store: repository.New(db), ota: ota, actions: actions, broker: broker, adminToken: token,
+		invitationMailer: mailer, enrollmentEnabled: enrollmentEnabled && broker != nil,
 	}
 
 	r := chi.NewRouter()
@@ -93,6 +106,7 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 		r.Post("/credentials/revoke-all", a.adminRevokeAllCredentials)
 		r.Put("/devices/brightness", a.adminSetDeviceBrightness)
 		r.Post("/devices/reset-nvs", a.adminSetDeviceResetNVS)
+		r.Post("/devices/enrollment/cancel", a.adminCancelEnrollment)
 		r.Put("/devices/{id}/config", a.setDeviceConfig)
 		r.Put("/devices/{id}/config/brightness", a.setDeviceBrightness)
 		r.Post("/devices/{id}/config/reset-nvs", a.setDeviceResetNVS)
