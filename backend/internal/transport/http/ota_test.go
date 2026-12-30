@@ -55,7 +55,7 @@ func TestOTAEndpoints(t *testing.T) {
 			}
 		}
 	}
-	ota, err := OpenOTAStore(dir, "https://updates.example.com")
+	ota, err := OpenOTAStore(dir, "https://updates.example.com", "per-device")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,19 +165,95 @@ func TestOTAEndpoints(t *testing.T) {
 	}
 }
 
+func TestOTAGlobalRelease(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	var tokens []string
+	for _, id := range []string{"device-a", "device-b"} {
+		if err := store.RegisterDevice(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		_, token, err := store.IssueDeviceToken(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens = append(tokens, token)
+	}
+	dir := t.TempDir()
+	for name, content := range map[string]string{"version.txt": "2\n", "2.bin": "shared firmware"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{"", "global"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			ota, err := OpenOTAStore(dir, "https://updates.example.com", mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ota.Close()
+			handler := NewRouterWithOTA(db, ota)
+			unauthenticated := httptest.NewRecorder()
+			handler.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, "/api/v1/ota/manifest", nil))
+			if unauthenticated.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated manifest: %d", unauthenticated.Code)
+			}
+			for _, token := range tokens {
+				request := func(path string) *httptest.ResponseRecorder {
+					r := httptest.NewRequest(http.MethodGet, path, nil)
+					r.Header.Set("Authorization", "Bearer "+token)
+					w := httptest.NewRecorder()
+					handler.ServeHTTP(w, r)
+					return w
+				}
+				w := request("/api/v1/ota/manifest")
+				var manifest struct {
+					Version uint32 `json:"version"`
+					URL     string `json:"url"`
+					SHA256  string `json:"sha256"`
+				}
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &manifest) != nil {
+					t.Fatalf("manifest: %d %s", w.Code, w.Body)
+				}
+				sum := sha256.Sum256([]byte("shared firmware"))
+				if manifest.Version != 2 || manifest.URL != "https://updates.example.com/api/v1/ota/firmware/2" ||
+					manifest.SHA256 != hex.EncodeToString(sum[:]) {
+					t.Fatalf("unexpected manifest: %+v", manifest)
+				}
+				image := request("/api/v1/ota/firmware/2")
+				if image.Code != http.StatusOK || image.Body.String() != "shared firmware" {
+					t.Fatalf("firmware: %d %s", image.Code, image.Body)
+				}
+				if missing := request("/api/v1/ota/firmware/3"); missing.Code != http.StatusNotFound {
+					t.Fatalf("missing firmware: %d", missing.Code)
+				}
+			}
+		})
+	}
+}
+
 func TestOTAConfiguration(t *testing.T) {
 	dir := t.TempDir()
 	for _, origin := range []string{"", "http://example.com", "https://example.com/path",
 		"https://user@example.com", "https://example.com?x=1", "https://example.com#fragment"} {
 		t.Run(fmt.Sprintf("%q", origin), func(t *testing.T) {
-			if ota, err := OpenOTAStore(dir, origin); err == nil {
+			if ota, err := OpenOTAStore(dir, origin, "global"); err == nil {
 				ota.Close()
 				t.Fatal("invalid origin accepted")
 			}
 		})
 	}
-	if ota, err := OpenOTAStore("", "https://example.com"); err == nil {
+	if ota, err := OpenOTAStore("", "https://example.com", "global"); err == nil {
 		ota.Close()
 		t.Fatal("empty directory accepted")
+	}
+	if ota, err := OpenOTAStore(dir, "https://example.com", "invalid"); err == nil {
+		ota.Close()
+		t.Fatal("invalid release mode accepted")
 	}
 }

@@ -51,7 +51,7 @@ func main() {
 	var ota *apphttp.OTAStore
 	otaDir, otaOrigin := os.Getenv("OTA_STORAGE_DIR"), os.Getenv("OTA_PUBLIC_ORIGIN")
 	if otaDir != "" || otaOrigin != "" {
-		ota, err = apphttp.OpenOTAStore(otaDir, otaOrigin)
+		ota, err = apphttp.OpenOTAStore(otaDir, otaOrigin, os.Getenv("OTA_RELEASE_MODE"))
 		if err != nil {
 			log.Fatalf("OTA configuration: %v", err)
 		}

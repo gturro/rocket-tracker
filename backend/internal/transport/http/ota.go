@@ -20,11 +20,15 @@ import (
 const maxOTAFirmwareSize = 1966080
 
 type OTAStore struct {
-	root   *os.Root
-	origin string
+	root      *os.Root
+	origin    string
+	perDevice bool
 }
 
-func OpenOTAStore(directory, origin string) (*OTAStore, error) {
+func OpenOTAStore(directory, origin, mode string) (*OTAStore, error) {
+	if mode != "" && mode != "global" && mode != "per-device" {
+		return nil, errors.New("OTA release mode must be global or per-device")
+	}
 	u, err := url.Parse(origin)
 	if directory == "" || err != nil || u.Scheme != "https" || u.Hostname() == "" ||
 		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" ||
@@ -36,12 +40,15 @@ func OpenOTAStore(directory, origin string) (*OTAStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open OTA storage: %w", err)
 	}
-	return &OTAStore{root: root, origin: strings.TrimSuffix(origin, "/")}, nil
+	return &OTAStore{root: root, origin: strings.TrimSuffix(origin, "/"), perDevice: mode == "per-device"}, nil
 }
 
 func (s *OTAStore) Close() error { return s.root.Close() }
 
 func (s *OTAStore) deviceRoot(deviceID string) (*os.Root, error) {
+	if !s.perDevice {
+		return s.root.OpenRoot(".")
+	}
 	key := sha256.Sum256([]byte(deviceID))
 	name := hex.EncodeToString(key[:])
 	info, err := s.root.Lstat(name)

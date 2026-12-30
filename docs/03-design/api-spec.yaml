@@ -19,7 +19,7 @@ info:
 
     Device requests require a separately provisioned bearer token. A device
     can read the compact launch, record only its own heartbeat, and set a
-    shared test launch time, and fetch its own OTA release. All other
+    shared test launch time, and fetch OTA releases. All other
     /api/v1 operations are denied. Administrative configuration endpoints use
     a separate `ADMIN_API_TOKEN`; they are not available when it is unset.
     Dashboard login and browser-session rate limits are implemented by the
@@ -125,8 +125,8 @@ paths:
   /api/v1/ota/manifest:
     get:
       tags: [Devices]
-      summary: Get the authenticated device's current OTA release
-      description: Returns a SHA-256 digest and an absolute HTTPS firmware URL.
+      summary: Get the current OTA release
+      description: Returns a SHA-256 digest and an absolute HTTPS firmware URL for the configured global or per-device release.
       responses:
         "200":
           description: The device's release manifest.
@@ -140,13 +140,13 @@ paths:
                   url: {type: string, format: uri}
                   sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
         "401": {description: Missing or invalid device token.}
-        "404": {description: No release for this device.}
+        "404": {description: No release available for the configured mode.}
         "500": {description: Invalid release or unavailable storage.}
         "503": {description: OTA or authentication is unavailable.}
   /api/v1/ota/firmware/{version}:
     get:
       tags: [Devices]
-      summary: Download a version of the authenticated device's firmware
+      summary: Download a version of the firmware for the configured OTA release mode
       parameters:
         - in: path
           name: version
@@ -160,7 +160,7 @@ paths:
               schema: {type: string, format: binary}
         "400": {description: Invalid version.}
         "401": {description: Missing or invalid device token.}
-        "404": {description: Image not found for this device.}
+        "404": {description: Image not found for the configured mode.}
         "500": {description: Invalid image or unavailable storage.}
         "503": {description: OTA or authentication is unavailable.}
   /api/v1/rocket-configurations:
