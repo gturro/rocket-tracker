@@ -807,6 +807,7 @@ paths:
     post:
       tags: [Devices]
       summary: Request a short-lived factory-device enrollment challenge
+      description: Returns challenge_id, an unpadded base64url nonce, and protocol "2".
       security: []
       responses:
         "201": {description: Challenge ID and nonce issued.}
@@ -815,17 +816,29 @@ paths:
   /api/v1/enrollment/start:
     post:
       tags: [Devices]
-      summary: Start enrollment with an Ed25519 challenge proof
+      summary: Start enrollment with a P-256 challenge proof
+      description: |
+        Submit factory_id, challenge_id, nonce, action "enroll", protocol "2",
+        verifier, and signature. The verifier is an unpadded base64url 32-byte
+        secret. Sign SHA-256 of the UTF-8 message
+        `enrollment-v2\n{factory_id}\n{challenge_id}\n{nonce}\nenroll\n2\n{verifier}`
+        using ECDSA P-256. Encode the 64-byte big-endian r || s signature as
+        unpadded base64url. The response includes enrollment_id, code,
+        expires_in_seconds and poll_interval_seconds.
       security: []
       responses:
-        "201": {description: Enrollment started; code is returned once.}
+        "201": {description: Enrollment started or the existing enrollment returned for a valid retry.}
         "401": {description: Invalid or substituted factory proof.}
         "409": {description: Challenge replayed or enrollment conflict.}
+        "410": {description: The existing enrollment for this verifier has expired.}
         "503": {description: Enrollment is disabled or unavailable.}
   /api/v1/enrollment/poll:
     post:
       tags: [Devices]
       summary: Poll for claim and credential delivery
+      description: |
+        Submit enrollment_id and verifier. A credentials_pending response
+        contains device_id, api.token, mqtt.username, and mqtt.password.
       security: []
       responses:
         "200": {description: Poll state; credential payload appears only after claim.}
@@ -836,11 +849,13 @@ paths:
     post:
       tags: [Devices]
       summary: Atomically acknowledge durable credential persistence
+      description: Submit enrollment_id, verifier, and api.token. A successful response has state "active".
       security: []
       responses:
         "200": {description: Credentials activated and delivery escrow deleted.}
         "401": {description: Invalid acknowledgment credentials.}
         "409": {description: Enrollment is not pending acknowledgment.}
+        "410": {description: The pending enrollment has expired.}
         "503": {description: Enrollment is disabled or unavailable.}
   /api/v1/customer/auth/sign-in:
     post:
@@ -955,7 +970,8 @@ paths:
   /api/v1/admin/factory-devices:
     post:
       tags: [Devices]
-      summary: Register a manufactured factory ID and Ed25519 public key
+      summary: Register a manufactured factory ID and P-256 public key
+      description: The public_key is an uncompressed 65-byte SEC1 point encoded as unpadded base64url.
       security:
         - adminBearer: []
       responses:

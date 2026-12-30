@@ -99,7 +99,11 @@ func (s *Store) AuthenticateDeviceToken(ctx context.Context, token string) (stri
 	hash := sha256.Sum256([]byte(token))
 	var id string
 	err = s.db.QueryRowContext(ctx, `
-		SELECT device_id FROM device_credentials WHERE token_hash = ? AND revoked_at IS NULL`,
+		SELECT device_id FROM device_credentials AS c
+		WHERE token_hash = ? AND revoked_at IS NULL
+		AND NOT EXISTS (
+			SELECT 1 FROM enrollments AS e WHERE e.credential_id = c.id AND e.state != 'active'
+		)`,
 		hash[:]).Scan(&id)
 	return id, notFound(err)
 }

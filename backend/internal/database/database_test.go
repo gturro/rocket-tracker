@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 5,
+		"SELECT COUNT(*) FROM schema_migrations": 6,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -90,6 +90,77 @@ func TestReopenPreservesDataAndForeignKeys(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO outcomes(launch_id, result) VALUES ('missing', 'GO')`); err == nil {
 		t.Fatal("foreign keys disabled after reopening")
+	}
+}
+
+func TestP256MigrationFromEnrollmentSchema(t *testing.T) {
+	for _, withFactory := range []bool{false, true} {
+		t.Run(map[bool]string{false: "empty registry", true: "existing factory"}[withFactory], func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "enrollment.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations(version TEXT PRIMARY KEY NOT NULL)`); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"001_baseline.sql", "002_unmatched_vehicles.sql", "003_device_credentials.sql", "004_device_pending_actions.sql", "005_server_enrollment.sql"} {
+				content, err := migrations.ReadFile("migrations/" + name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, string(content)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if withFactory {
+				if _, err := db.ExecContext(ctx, `
+					INSERT INTO devices(id,created_at,updated_at) VALUES('device','now','now');
+					INSERT INTO factory_devices(factory_id,public_key,stable_device_id,created_at,updated_at)
+					VALUES('factory',zeroblob(32),'device','now','now')`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = Open(ctx, path)
+			if withFactory {
+				if err == nil {
+					db.Close()
+					t.Fatal("migration discarded an existing factory identity")
+				}
+				db, err = sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				var size int
+				if err := db.QueryRowContext(ctx, `SELECT length(public_key) FROM factory_devices WHERE factory_id='factory'`).Scan(&size); err != nil || size != 32 {
+					t.Fatalf("factory identity not preserved after failed migration: size=%d err=%v", size, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(ctx, `INSERT INTO devices(id,created_at,updated_at) VALUES('device','now','now')`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO factory_devices(factory_id,public_key,stable_device_id,created_at,updated_at)
+				VALUES('factory',zeroblob(65),'device','now','now')`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO enrollment_challenges(id,factory_id,nonce_hash,expires_at,created_at)
+				VALUES('challenge','factory',zeroblob(32),'later','now')`); err != nil {
+				t.Fatalf("foreign key to migrated factory table failed: %v", err)
+			}
+		})
 	}
 }
 

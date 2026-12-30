@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/mail"
 	"strings"
 	"time"
@@ -25,6 +27,8 @@ const (
 	enrollmentLifetime = 15 * time.Minute
 	sessionLifetime    = 12 * time.Hour
 )
+
+var ErrEnrollmentExpired = errors.New("enrollment expired")
 
 type FactoryDevice struct {
 	FactoryID      string         `json:"factory_id"`
@@ -47,8 +51,9 @@ type CredentialDelivery struct {
 		Token string `json:"token"`
 	} `json:"api"`
 	MQTT struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username       string `json:"username"`
+		Password       string `json:"password"`
+		SubscribeTopic string `json:"subscribe_topic"`
 	} `json:"mqtt"`
 	DeviceID string `json:"device_id"`
 }
@@ -99,7 +104,16 @@ func hashBytes(value []byte) [32]byte { return sha256.Sum256(value) }
 func encodeToken(value []byte) string { return base64.RawURLEncoding.EncodeToString(value) }
 
 func (s *Store) RegisterFactoryDevice(ctx context.Context, factoryID string, publicKey []byte) (string, error) {
-	if strings.TrimSpace(factoryID) == "" || len(factoryID) > 128 || len(publicKey) != ed25519.PublicKeySize {
+	if len(factoryID) == 0 || len(factoryID) > 128 {
+		return "", fmt.Errorf("invalid factory identity")
+	}
+	for _, c := range factoryID {
+		if c < 33 || c > 126 {
+			return "", fmt.Errorf("invalid factory identity")
+		}
+	}
+	x, _ := elliptic.Unmarshal(elliptic.P256(), publicKey)
+	if x == nil {
 		return "", fmt.Errorf("invalid factory identity")
 	}
 	stableID := uuid.NewString()
@@ -163,7 +177,7 @@ func (s *Store) CreateEnrollmentChallenge(ctx context.Context, factoryID string)
 }
 
 func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, nonce, action, protocol, verifier string, signature []byte) (*EnrollmentStatus, error) {
-	if action != "enroll" || protocol != "1" || len(verifier) != 43 {
+	if action != "enroll" || protocol != "2" || len(verifier) != 43 {
 		return nil, fmt.Errorf("invalid enrollment request")
 	}
 	verifierRaw, err := base64.RawURLEncoding.DecodeString(verifier)
@@ -200,8 +214,13 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 	if revoked.Valid {
 		return nil, ErrNotFound
 	}
-	message := []byte(factoryID + "\n" + challengeID + "\n" + nonce + "\n" + action + "\n" + protocol)
-	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(ed25519.PublicKey(publicKey), message, signature) {
+	x, y := elliptic.Unmarshal(elliptic.P256(), publicKey)
+	message := []byte("enrollment-v2\n" + factoryID + "\n" + challengeID + "\n" + nonce + "\n" + action + "\n" + protocol + "\n" + verifier)
+	digest := sha256.Sum256(message)
+	if x == nil || len(signature) != 64 || !ecdsa.Verify(
+		&ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, digest[:],
+		new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:]),
+	) {
 		return nil, ErrNotFound
 	}
 
@@ -219,12 +238,22 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 		return nil, ErrConflict
 	}
 	verifierHash := hashBytes(verifierRaw)
-	var existingID, existingExpiry string
+	var existingID, existingExpiry, existingState string
 	var existingCodeCiphertext, existingCodeNonce []byte
-	err = tx.QueryRowContext(ctx, `SELECT id,expires_at,code_ciphertext,code_nonce FROM enrollments
-		WHERE factory_id=? AND verifier_hash=? AND state='pending'`, factoryID, verifierHash[:]).
-		Scan(&existingID, &existingExpiry, &existingCodeCiphertext, &existingCodeNonce)
+	err = tx.QueryRowContext(ctx, `SELECT id,expires_at,state,code_ciphertext,code_nonce FROM enrollments
+		WHERE factory_id=? AND verifier_hash=?`, factoryID, verifierHash[:]).
+		Scan(&existingID, &existingExpiry, &existingState, &existingCodeCiphertext, &existingCodeNonce)
 	if err == nil {
+		if existingState != "pending" && existingState != "claimed" && existingState != "credentials_pending" && existingState != "active" {
+			return nil, ErrEnrollmentExpired
+		}
+		expiry, parseErr := time.Parse(time.RFC3339Nano, existingExpiry)
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid enrollment expiry: %w", parseErr)
+		}
+		if !expiry.After(time.Now()) {
+			return nil, ErrEnrollmentExpired
+		}
 		plainCode, decryptErr := s.decryptEscrow(existingCodeCiphertext, existingCodeNonce)
 		if decryptErr != nil {
 			return nil, decryptErr
@@ -232,7 +261,7 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
-		return &EnrollmentStatus{EnrollmentID: existingID, State: "pending", ExpiresAt: existingExpiry, PollInterval: 5, Code: string(plainCode)}, nil
+		return &EnrollmentStatus{EnrollmentID: existingID, State: existingState, ExpiresAt: existingExpiry, PollInterval: 5, Code: string(plainCode)}, nil
 	}
 	if err != sql.ErrNoRows {
 		return nil, err
@@ -397,7 +426,10 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 	if err != nil {
 		return nil, nil, notFound(err)
 	}
-	expiry, _ := time.Parse(time.RFC3339Nano, expires)
+	expiry, err := time.Parse(time.RFC3339Nano, expires)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid enrollment expiry: %w", err)
+	}
 	if expiry.Before(time.Now()) {
 		return nil, nil, ErrConflict
 	}
@@ -410,7 +442,10 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 			return nil, nil, err
 		}
 		defer tx.Rollback()
-		apiTokenBytes, _ := randomBytes(32)
+		apiTokenBytes, err := randomBytes(32)
+		if err != nil {
+			return nil, nil, err
+		}
 		apiToken := encodeToken(apiTokenBytes)
 		apiHash := hashBytes([]byte(apiToken))
 		now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -418,8 +453,14 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 		if err != nil {
 			return nil, nil, err
 		}
-		credentialID, _ := res.LastInsertId()
-		mqttPasswordBytes, _ := randomBytes(32)
+		credentialID, err := res.LastInsertId()
+		if err != nil {
+			return nil, nil, err
+		}
+		mqttPasswordBytes, err := randomBytes(32)
+		if err != nil {
+			return nil, nil, err
+		}
 		mqttPassword := encodeToken(mqttPasswordBytes)
 		mqttUsername := "device-" + uuid.NewString()
 		mqttHash := hashBytes([]byte(mqttPassword))
@@ -431,12 +472,19 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 		delivery.API.Token = apiToken
 		delivery.MQTT.Username = mqttUsername
 		delivery.MQTT.Password = mqttPassword
-		plain, _ := json.Marshal(delivery)
+		delivery.MQTT.SubscribeTopic = "launch/status"
+		plain, err := json.Marshal(delivery)
+		if err != nil {
+			return nil, nil, err
+		}
 		escrowCipher, nonce, err := s.encryptEscrow(plain)
 		if err != nil {
 			return nil, nil, err
 		}
-		ackBytes, _ := randomBytes(32)
+		ackBytes, err := randomBytes(32)
+		if err != nil {
+			return nil, nil, err
+		}
 		ackHash := hashBytes(ackBytes)
 		res, err = tx.ExecContext(ctx, `UPDATE enrollments SET state='credentials_pending',credential_id=?,escrow_ciphertext=?,escrow_nonce=?,ack_token_hash=?,updated_at=? WHERE id=? AND state='claimed'`,
 			credentialID, escrowCipher, nonce, ackHash[:], now, enrollmentID)
@@ -452,16 +500,19 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 		}
 		return &EnrollmentStatus{EnrollmentID: enrollmentID, State: "credentials_pending", ExpiresAt: expires, PollInterval: 5}, &delivery, nil
 	}
-	if state == "credentials_pending" || state == "active" {
-		if len(escrow) > 0 && len(nonce) > 0 {
-			plain, err := s.decryptEscrow(escrow, nonce)
-			if err == nil {
-				var delivery CredentialDelivery
-				if err := json.Unmarshal(plain, &delivery); err == nil {
-					return &EnrollmentStatus{EnrollmentID: enrollmentID, State: state, ExpiresAt: expires, PollInterval: 5}, &delivery, nil
-				}
-			}
+	if state == "credentials_pending" {
+		if len(escrow) == 0 || len(nonce) == 0 {
+			return nil, nil, fmt.Errorf("credential escrow is missing")
 		}
+		plain, err := s.decryptEscrow(escrow, nonce)
+		if err != nil {
+			return nil, nil, fmt.Errorf("decrypt credential escrow: %w", err)
+		}
+		var delivery CredentialDelivery
+		if err := json.Unmarshal(plain, &delivery); err != nil {
+			return nil, nil, fmt.Errorf("decode credential escrow: %w", err)
+		}
+		return &EnrollmentStatus{EnrollmentID: enrollmentID, State: state, ExpiresAt: expires, PollInterval: 5}, &delivery, nil
 	}
 	return &EnrollmentStatus{EnrollmentID: enrollmentID, State: state, ExpiresAt: expires, PollInterval: 5}, nil, nil
 }
@@ -489,16 +540,26 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 	if err != nil {
 		return nil, notFound(err)
 	}
-	if state == "active" {
-		return &EnrollmentStatus{EnrollmentID: enrollmentID, State: "active", ExpiresAt: expires, PollInterval: 5}, tx.Commit()
-	}
-	if state != "credentials_pending" || !credentialID.Valid {
+	if (state != "credentials_pending" && state != "active") || !credentialID.Valid {
 		return nil, ErrConflict
 	}
 	var count int
 	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_credentials WHERE id=? AND token_hash=? AND revoked_at IS NULL`, credentialID.Int64, apiHash[:]).Scan(&count)
-	if err != nil || count != 1 {
+	if err != nil {
+		return nil, err
+	}
+	if count != 1 {
 		return nil, ErrNotFound
+	}
+	if state == "active" {
+		return &EnrollmentStatus{EnrollmentID: enrollmentID, State: "active", ExpiresAt: expires, PollInterval: 5}, tx.Commit()
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, expires)
+	if err != nil {
+		return nil, fmt.Errorf("invalid enrollment expiry: %w", err)
+	}
+	if !expiry.After(time.Now()) {
+		return nil, ErrEnrollmentExpired
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='active' WHERE device_id=(SELECT stable_device_id FROM enrollments WHERE id=?) AND state='pending'`, enrollmentID); err != nil {
