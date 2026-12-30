@@ -2,9 +2,90 @@ package http
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+
+	"github.com/resend/resend-go/v4"
+	"golang.org/x/net/html"
 )
+
+func TestResendInvitationSendsHTML(t *testing.T) {
+	requests := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"email-id"}`))
+	}))
+	defer server.Close()
+
+	client := resend.NewClient("re_test")
+	baseURL, err := url.Parse(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.BaseURL = baseURL
+	mailer := resendInvitationMailer{client: client, from: "invites@example.test", publicSite: "https://dashboard.example.test"}
+
+	for _, link := range []string{
+		mailer.InvitationLink("invitation-id", "secret+/="),
+		`https://dashboard.example.test/invite?value="&next=<test>`,
+	} {
+		if err := mailer.SendInvitation(context.Background(), "user@example.test", link); err != nil {
+			t.Fatal(err)
+		}
+		var message struct {
+			HTML string `json:"html"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(<-requests, &message); err != nil {
+			t.Fatal(err)
+		}
+		if message.Text != "Accept your invitation using this secure link:\n"+link {
+			t.Fatalf("plain-text invitation = %q", message.Text)
+		}
+		if strings.ContainsAny(message.HTML, "\r\n") || !strings.Contains(message.HTML, "<!--[if mso]>") ||
+			!strings.Contains(message.HTML, "<![endif]-->") || !strings.Contains(message.HTML, "ROCKET TRACKER") {
+			t.Fatalf("HTML invitation is missing minified template content: %q", message.HTML)
+		}
+		document, err := html.Parse(strings.NewReader(message.HTML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var links []*html.Node
+		var visit func(*html.Node)
+		visit = func(node *html.Node) {
+			if node.Type == html.ElementNode && node.Data == "a" {
+				links = append(links, node)
+			}
+			for child := node.FirstChild; child != nil; child = child.NextSibling {
+				visit(child)
+			}
+		}
+		visit(document)
+		if len(links) != 1 {
+			t.Fatalf("got %d invitation links, want 1", len(links))
+		}
+		var href string
+		for _, attribute := range links[0].Attr {
+			if attribute.Key == "href" {
+				href = attribute.Val
+			}
+		}
+		if href != link || len(links[0].Attr) != 5 {
+			t.Fatalf("invitation link attributes = %#v, want href %q", links[0].Attr, link)
+		}
+	}
+}
 
 func TestResendInvitationConfigurationAndFragmentLink(t *testing.T) {
 	for _, key := range []string{
