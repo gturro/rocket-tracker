@@ -267,6 +267,21 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 		return nil, err
 	}
 
+	nowText := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at=?
+		WHERE revoked_at IS NULL AND id IN (SELECT credential_id FROM enrollments
+		WHERE factory_id=? AND state IN ('claimed','credentials_pending'))`, nowText, factoryID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=?
+		WHERE device_id=(SELECT stable_device_id FROM factory_devices WHERE factory_id=?) AND state='pending'`, nowText, factoryID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET state='expired',escrow_ciphertext=NULL,escrow_nonce=NULL,ack_token_hash=NULL,updated_at=?
+		WHERE factory_id=? AND state IN ('pending','claimed','credentials_pending')`, nowText, factoryID); err != nil {
+		return nil, err
+	}
+
 	code, err := generateEnrollmentCode(tx)
 	if err != nil {
 		return nil, err
@@ -309,7 +324,7 @@ func generateEnrollmentCode(tx *sql.Tx) (string, error) {
 		codeStr := string(code[:3]) + "-" + string(code[3:])
 		hash := hashBytes([]byte(codeStr))
 		var count int
-		if err := tx.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM enrollments WHERE code_hash=? AND state='pending'`, hash[:]).Scan(&count); err != nil {
+		if err := tx.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM enrollments WHERE code_hash=?`, hash[:]).Scan(&count); err != nil {
 			return "", err
 		}
 		if count == 0 {
@@ -323,9 +338,8 @@ func (s *Store) LookupEnrollmentClaim(ctx context.Context, code string) (*Enroll
 	code = strings.ToUpper(strings.TrimSpace(code))
 	hash := hashBytes([]byte(code))
 	var id, factoryID, stableID, state, expires string
-	var owner sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT id,factory_id,stable_device_id,owner_user_id,state,expires_at FROM enrollments WHERE code_hash=?`, hash[:]).
-		Scan(&id, &factoryID, &stableID, &owner, &state, &expires)
+	err := s.db.QueryRowContext(ctx, `SELECT id,factory_id,stable_device_id,state,expires_at FROM enrollments WHERE code_hash=?`, hash[:]).
+		Scan(&id, &factoryID, &stableID, &state, &expires)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -333,21 +347,14 @@ func (s *Store) LookupEnrollmentClaim(ctx context.Context, code string) (*Enroll
 	if err != nil || expiry.Before(time.Now()) {
 		return nil, ErrConflict
 	}
-	if owner.Valid {
-		return &EnrollmentStatus{EnrollmentID: id, State: state, ExistingOwner: true, RequiresConfirmation: true, ExpiresAt: expires, PollInterval: 5}, nil
+	var existingOwner bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM device_ownership WHERE device_id=?)`, stableID).Scan(&existingOwner); err != nil {
+		return nil, err
 	}
-	if state != "pending" {
-		return &EnrollmentStatus{EnrollmentID: id, State: state, ExpiresAt: expires, PollInterval: 5}, nil
-	}
-	var existingOwner sql.NullString
-	_ = s.db.QueryRowContext(ctx, `SELECT owner_user_id FROM device_ownership WHERE device_id=?`, stableID).Scan(&existingOwner)
-	if existingOwner.Valid {
-		return &EnrollmentStatus{EnrollmentID: id, State: state, ExistingOwner: true, RequiresConfirmation: true, ExpiresAt: expires, PollInterval: 5}, nil
-	}
-	return &EnrollmentStatus{EnrollmentID: id, State: state, ExistingOwner: false, RequiresConfirmation: false, ExpiresAt: expires, PollInterval: 5}, nil
+	return &EnrollmentStatus{EnrollmentID: id, State: state, ExistingOwner: existingOwner, ExpiresAt: expires, PollInterval: 5}, nil
 }
 
-func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, confirmed bool) (*EnrollmentStatus, error) {
+func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, _ bool) (*EnrollmentStatus, error) {
 	code = strings.ToUpper(strings.TrimSpace(code))
 	hash := hashBytes([]byte(code))
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -356,24 +363,27 @@ func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, confir
 	}
 	defer tx.Rollback()
 	var id, stableID, state, expires string
-	var existingOwner sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT e.id,e.stable_device_id,e.owner_user_id,e.state,e.expires_at FROM enrollments e WHERE e.code_hash=?`, hash[:]).
-		Scan(&id, &stableID, &existingOwner, &state, &expires)
+	err = tx.QueryRowContext(ctx, `SELECT e.id,e.stable_device_id,e.state,e.expires_at FROM enrollments e WHERE e.code_hash=?`, hash[:]).
+		Scan(&id, &stableID, &state, &expires)
 	if err != nil {
 		return nil, notFound(err)
 	}
-	expiry, _ := time.Parse(time.RFC3339Nano, expires)
-	if expiry.Before(time.Now()) {
+	expiry, err := time.Parse(time.RFC3339Nano, expires)
+	if err != nil {
+		return nil, fmt.Errorf("invalid enrollment expiry: %w", err)
+	}
+	if !expiry.After(time.Now()) {
 		return nil, ErrConflict
 	}
 	if state != "pending" {
 		return nil, ErrConflict
 	}
-	var ownershipOwner sql.NullString
-	_ = tx.QueryRowContext(ctx, `SELECT owner_user_id FROM device_ownership WHERE device_id=?`, stableID).Scan(&ownershipOwner)
-	needsConfirmation := existingOwner.Valid || ownershipOwner.Valid
-	if needsConfirmation && !confirmed {
-		return nil, errors.New("confirmation required")
+	var owned bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM device_ownership WHERE device_id=?)`, stableID).Scan(&owned); err != nil {
+		return nil, err
+	}
+	if owned {
+		return nil, ErrConflict
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `UPDATE enrollments SET owner_user_id=?,state='claimed',claimed_at=?,updated_at=? WHERE id=? AND state='pending'`,
@@ -384,22 +394,6 @@ func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, confir
 	n, _ := res.RowsAffected()
 	if n != 1 {
 		return nil, ErrConflict
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at) VALUES(?,?,?,?)
-		ON CONFLICT(device_id) DO UPDATE SET owner_user_id=excluded.owner_user_id,claimed_at=excluded.claimed_at,updated_at=excluded.updated_at`,
-		stableID, userID, now, now); err != nil {
-		return nil, err
-	}
-	if needsConfirmation {
-		if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL`, now, stableID); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='revoked',revoked_at=? WHERE device_id=? AND state!='revoked'`, now, stableID); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_device_actions WHERE device_id=?`, stableID); err != nil {
-			return nil, err
-		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO enrollment_audit(actor_type,actor_id,device_id,event,created_at) VALUES('user',?,?,?,?)`,
 		userID, stableID, "claimed", now); err != nil { /* audit is persisted in the same transaction */
@@ -562,6 +556,20 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 		return nil, ErrEnrollmentExpired
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)
+		SELECT stable_device_id,owner_user_id,claimed_at,? FROM enrollments
+		WHERE id=? AND state='credentials_pending' AND owner_user_id IS NOT NULL
+		ON CONFLICT(device_id) DO NOTHING`, now, enrollmentID)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, ErrConflict
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE broker_credentials SET state='active' WHERE device_id=(SELECT stable_device_id FROM enrollments WHERE id=?) AND state='pending'`, enrollmentID); err != nil {
 		return nil, err
 	}

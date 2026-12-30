@@ -164,6 +164,166 @@ func signEnrollment(t *testing.T, key *ecdsa.PrivateKey, factoryID, challengeID,
 	return signature
 }
 
+func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := New(db)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factoryID = "release-test"
+	deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.CreateAdminOrCustomer(ctx, "first@example.com", "password-at-least-twelve", "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.CreateAdminOrCustomer(ctx, "second@example.com", "password-at-least-twelve", "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() (*EnrollmentStatus, string) {
+		t.Helper()
+		challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifierBytes := make([]byte, 32)
+		if _, err := rand.Read(verifierBytes); err != nil {
+			t.Fatal(err)
+		}
+		verifier := base64.RawURLEncoding.EncodeToString(verifierBytes)
+		enrollment, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier, signEnrollment(t, key, factoryID, challenge, nonce, verifier))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enrollment, verifier
+	}
+	one, verifierOne := start()
+	if _, err := store.ClaimEnrollment(ctx, one.Code, first.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := store.ListOwnedDevices(ctx, first.ID)
+	if err != nil || len(devices) != 0 {
+		t.Fatalf("unacknowledged ownership: %+v, %v", devices, err)
+	}
+	_, oldDelivery, err := store.PollEnrollment(ctx, one.EnrollmentID, verifierOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enrollments SET expires_at='2000-01-01T00:00:00Z' WHERE id=?`, one.EnrollmentID); err != nil {
+		t.Fatal(err)
+	}
+	two, verifierTwo := start()
+	lookup, err := store.LookupEnrollmentClaim(ctx, two.Code)
+	if err != nil || lookup.ExistingOwner || lookup.RequiresConfirmation {
+		t.Fatalf("new claim lookup: %+v, %v", lookup, err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, one.EnrollmentID, verifierOne, oldDelivery.API.Token); err != ErrConflict {
+		t.Fatalf("superseded acknowledgment: %v", err)
+	}
+	var oldRevoked bool
+	oldHash := hashBytes([]byte(oldDelivery.API.Token))
+	if err := db.QueryRowContext(ctx, `SELECT revoked_at IS NOT NULL FROM device_credentials WHERE token_hash=?`,
+		oldHash[:]).Scan(&oldRevoked); err != nil || !oldRevoked {
+		t.Fatalf("old credential not revoked: %v, %v", oldRevoked, err)
+	}
+	if _, err := store.ClaimEnrollment(ctx, two.Code, second.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	_, delivery, err := store.PollEnrollment(ctx, two.EnrollmentID, verifierTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, two.EnrollmentID, verifierTwo, delivery.API.Token); err != nil {
+		t.Fatal(err)
+	}
+	three, _ := start()
+	lookup, err = store.LookupEnrollmentClaim(ctx, three.Code)
+	if err != nil || !lookup.ExistingOwner || lookup.RequiresConfirmation {
+		t.Fatalf("owned device lookup: %+v, %v", lookup, err)
+	}
+	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
+		t.Fatalf("transferred active device: %v", err)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != nil {
+		t.Fatalf("claim revoked active credential: %v", err)
+	}
+	if _, err := store.RequestDeviceRelease(ctx, first.ID, deviceID); err != ErrNotFound {
+		t.Fatalf("non-owner release: %v", err)
+	}
+	releaseID, err := store.RequestDeviceRelease(ctx, second.ID, deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := store.RequestDeviceRelease(ctx, second.ID, deviceID); err != nil || retry != releaseID {
+		t.Fatalf("release retry: %q, %v", retry, err)
+	}
+	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
+		t.Fatalf("pending release allowed claim: %v", err)
+	}
+	challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AcknowledgeDeviceRelease(ctx, factoryID, releaseID, challenge, nonce, make([]byte, 64)); err != ErrNotFound {
+		t.Fatalf("invalid release proof: %v", err)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != nil {
+		t.Fatalf("invalid release proof revoked credential: %v", err)
+	}
+	ack := func(release string) error {
+		t.Helper()
+		challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + release + "\n" + challenge + "\n" + nonce))
+		r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		signature := make([]byte, 64)
+		r.FillBytes(signature[:32])
+		s.FillBytes(signature[32:])
+		return store.AcknowledgeDeviceRelease(ctx, factoryID, release, challenge, nonce, signature)
+	}
+	if err := ack(releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != ErrNotFound {
+		t.Fatalf("released credential still active: %v", err)
+	}
+	if pending, err := store.PendingDeviceRelease(ctx, deviceID); err != nil || pending != "" {
+		t.Fatalf("release still pending: %q, %v", pending, err)
+	}
+	four, verifierFour := start()
+	if _, err := store.ClaimEnrollment(ctx, four.Code, first.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	_, nextDelivery, err := store.PollEnrollment(ctx, four.EnrollmentID, verifierFour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, four.EnrollmentID, verifierFour, nextDelivery.API.Token); err != nil {
+		t.Fatal(err)
+	}
+	if err := ack(releaseID); err != nil {
+		t.Fatalf("release acknowledgment retry: %v", err)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, nextDelivery.API.Token); err != nil {
+		t.Fatalf("old acknowledgment revoked new owner: %v", err)
+	}
+}
+
 func TestInvitationRequiresSuccessfulDeliveryAndAcceptsOnlyOnce(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")

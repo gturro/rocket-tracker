@@ -174,6 +174,59 @@ func (a *api) enrollmentAck(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *api) deviceReleaseAck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FactoryID   string `json:"factory_id"`
+		ReleaseID   string `json:"release_id"`
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Signature   string `json:"signature"`
+	}
+	if !decodeBoundedEnrollmentJSON(w, r, &req) {
+		return
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(req.Signature)
+	if err != nil || len(signature) != 64 {
+		writeError(w, http.StatusUnauthorized, "invalid proof")
+		return
+	}
+	err = a.store.AcknowledgeDeviceRelease(r.Context(), req.FactoryID, req.ReleaseID, req.ChallengeID, req.Nonce, signature)
+	switch {
+	case errors.Is(err, repository.ErrNotFound):
+		writeError(w, http.StatusUnauthorized, "invalid proof")
+	case errors.Is(err, repository.ErrConflict):
+		writeError(w, http.StatusConflict, "release conflict")
+	case err != nil:
+		writeError(w, http.StatusServiceUnavailable, "release unavailable")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (a *api) customerRelease(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(os.Getenv("DEVICE_RELEASE_ENABLED"), "true") {
+		writeError(w, http.StatusServiceUnavailable, "device release is not enabled")
+		return
+	}
+	if !requireEmptyBody(w, r) {
+		return
+	}
+	deviceID, ok := adminDeviceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "a valid device_id is required")
+		return
+	}
+	user, _ := customerUser(r)
+	id, err := a.store.RequestDeviceRelease(r.Context(), user.ID, deviceID)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "device not found")
+	} else if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "release unavailable")
+	} else {
+		writeJSON(w, http.StatusAccepted, map[string]string{"release_id": id, "state": "pending"})
+	}
+}
+
 type signInRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
@@ -314,8 +367,6 @@ func (a *api) customerClaim(w http.ResponseWriter, r *http.Request) {
 	user, _ := customerUser(r)
 	status, err := a.store.ClaimEnrollment(r.Context(), req.Code, user.ID, req.Confirmed)
 	switch {
-	case err != nil && err.Error() == "confirmation required":
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "confirmation required", "requires_confirmation": true})
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(w, http.StatusNotFound, "code not found")
 	case errors.Is(err, repository.ErrConflict):

@@ -107,6 +107,7 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 		r.Post("/start", a.enrollmentStart)
 		r.Post("/poll", a.enrollmentPoll)
 		r.Post("/ack", a.enrollmentAck)
+		r.Post("/release/ack", a.deviceReleaseAck)
 	})
 
 	r.Route("/api/v1/invitations", func(r chi.Router) {
@@ -128,6 +129,7 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 			r.With(a.requireCustomerMutation).Patch("/devices", a.customerUpdateDevice)
 			r.With(a.requireCustomerMutation).Put("/devices/brightness", a.customerSetBrightness)
 			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/devices/reset-nvs", a.customerResetNVS)
+			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/devices/release", a.customerRelease)
 		})
 	})
 
@@ -209,6 +211,15 @@ func (a *api) recordHeartbeatAndRespond(w http.ResponseWriter, r *http.Request, 
 		respond(w, nil, err)
 		return
 	}
+	releaseID, err := a.store.PendingDeviceRelease(r.Context(), deviceID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "device release unavailable")
+		return
+	}
+	if releaseID != "" {
+		writeJSON(w, http.StatusOK, map[string]bool{"config": true})
+		return
+	}
 	if a.actions.Pending(deviceID) {
 		writeJSON(w, http.StatusOK, map[string]bool{"config": true})
 		return
@@ -220,6 +231,15 @@ func (a *api) deviceConfig(w http.ResponseWriter, r *http.Request) {
 	deviceID, _ := r.Context().Value(deviceIDKey{}).(string)
 	if deviceID == "" {
 		forbidden(w, r)
+		return
+	}
+	releaseID, err := a.store.PendingDeviceRelease(r.Context(), deviceID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "device release unavailable")
+		return
+	}
+	if releaseID != "" {
+		writeJSON(w, http.StatusOK, map[string]string{"releaseCredentials": releaseID})
 		return
 	}
 	payload, ok, err := a.actions.Consume(r.Context(), deviceID)
