@@ -105,14 +105,11 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 		r.Delete("/credentials", a.adminRevokeCredential)
 		r.Post("/credentials/revoke-all", a.adminRevokeAllCredentials)
 		r.Put("/devices/brightness", a.adminSetDeviceBrightness)
-		r.Post("/devices/reset-nvs", a.adminSetDeviceResetNVS)
 		r.Post("/devices/enrollment/cancel", a.adminCancelEnrollment)
 		r.With(a.requireEnrollmentEnabled).Post("/devices/release", a.adminRelease)
 		r.Put("/devices/{id}/config", a.setDeviceConfig)
 		r.Put("/devices/{id}/config/brightness", a.setDeviceBrightness)
-		r.Post("/devices/{id}/config/reset-nvs", a.setDeviceResetNVS)
 		r.Put("/devices/{id}/brightness", a.setDeviceBrightness)
-		r.Post("/devices/{id}/reset-nvs", a.setDeviceResetNVS)
 	})
 
 	r.Route("/api/v1/enrollment", func(r chi.Router) {
@@ -144,7 +141,6 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 			r.With(a.requireCustomerMutation).Patch("/devices", a.customerUpdateDevice)
 			r.With(a.requireCustomerMutation).Put("/devices/config", a.customerSetDeviceConfig)
 			r.With(a.requireCustomerMutation).Put("/devices/brightness", a.customerSetBrightness)
-			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/devices/reset-nvs", a.customerResetNVS)
 			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/devices/release", a.customerRelease)
 		})
 	})
@@ -339,27 +335,6 @@ func (a *api) setDeviceBrightnessForID(w http.ResponseWriter, r *http.Request, d
 		return
 	}
 	if err := a.actions.Publish(r.Context(), deviceID, normalized); err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "device not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "configuration unavailable")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *api) setDeviceResetNVS(w http.ResponseWriter, r *http.Request) {
-	deviceID := strings.TrimSpace(chi.URLParam(r, "id"))
-	if deviceID == "" {
-		writeError(w, http.StatusBadRequest, "invalid device id")
-		return
-	}
-	a.setDeviceResetNVSForID(w, r, deviceID)
-}
-
-func (a *api) setDeviceResetNVSForID(w http.ResponseWriter, r *http.Request, deviceID string) {
-	if err := a.actions.SetResetNVS(r.Context(), deviceID); err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "device not found")
 			return

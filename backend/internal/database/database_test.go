@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 9,
+		"SELECT COUNT(*) FROM schema_migrations": 10,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -54,6 +54,41 @@ func TestSchemaAndSeed(t *testing.T) {
 	}
 	if unpairedChangZheng != 0 {
 		t.Errorf("found %d Chang Zheng names without a matching Long March alias", unpairedChangZheng)
+	}
+}
+
+func TestProhibitedActionMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO devices(id,created_at,updated_at) VALUES
+			('prohibited','now','now'),('mixed','now','now'),('allowed','now','now'),('invalid','now','now');
+		INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at) VALUES
+			('prohibited','{"resetNvs":true}','now','now'),
+			('mixed','{"brightness":128,"resetNvs":null}','now','now'),
+			('allowed','{"brightness":128}','now','now'),
+			('invalid','not json','now','now');
+		DELETE FROM schema_migrations WHERE version='010_remove_prohibited_actions.sql';`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for device, want := range map[string]int{"prohibited": 0, "mixed": 0, "allowed": 1, "invalid": 1} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_device_actions WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
+			t.Errorf("%s action: got %d, want %d, error %v", device, count, want, err)
+		}
 	}
 }
 

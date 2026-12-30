@@ -19,7 +19,7 @@ func TestParsePayload(t *testing.T) {
 	}{
 		{"brightness minimum", `{"brightness":0}`, false},
 		{"brightness maximum", `{"brightness":255}`, false},
-		{"reset", `{"resetNvs":true}`, false},
+		{"prohibited action", `{"resetNvs":true}`, true},
 		{"timezone", `{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`, false},
 		{"time format 12-hour", `{"timeFormat":"12-hour"}`, false},
 		{"time format 24-hour", `{"timeFormat":"24-hour"}`, false},
@@ -124,8 +124,32 @@ func TestPublishValidationAndUnknownDevice(t *testing.T) {
 	if err := actions.Publish(ctx, "device-a", json.RawMessage(`{"brightness":-1}`)); err == nil {
 		t.Fatal("invalid payload was accepted")
 	}
-	if err := actions.SetResetNVS(ctx, "missing"); err == nil {
+	if err := actions.SetBrightness(ctx, "missing", 128); err == nil {
 		t.Fatal("unknown device was accepted")
+	}
+}
+
+func TestConsumeRejectsProhibitedPersistedAction(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := repository.New(db).RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	actions := NewStore(db)
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE pending_device_actions SET payload=? WHERE device_id=?`,
+		`{"resetNvs":true}`, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	payload, ok, err := actions.Consume(ctx, "device-a")
+	if err == nil || ok || len(payload) != 0 {
+		t.Fatalf("prohibited action delivered: payload=%s ok=%v err=%v", payload, ok, err)
 	}
 }
 
@@ -141,7 +165,7 @@ func TestConcurrentConsume(t *testing.T) {
 		t.Fatal(err)
 	}
 	actions := NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,7 +204,7 @@ func TestConsumeDoesNotDeliverActionAfterOutOfBandDeleteAndRecreate(t *testing.T
 		t.Fatal(err)
 	}
 	actions := NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, "device-a"); err != nil {

@@ -227,15 +227,7 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-                - $ref: "#/components/schemas/DeviceConfigAction"
-                - type: object
-                  required: [resetNvs]
-                  additionalProperties: false
-                  properties:
-                    resetNvs:
-                      type: boolean
-                      const: true
+              $ref: "#/components/schemas/DeviceConfigAction"
       responses:
         "204":
           description: Action queued.
@@ -278,26 +270,6 @@ paths:
           description: Brightness action queued.
         "400":
           description: Invalid brightness.
-        "401":
-          description: Missing or invalid admin bearer token.
-        "404":
-          description: Device not found.
-  /api/v1/admin/devices/{device_id}/reset-nvs:
-    post:
-      tags:
-        - Devices
-      summary: Queue an NVS reset action
-      security:
-        - adminBearer: []
-      parameters:
-        - name: device_id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        "204":
-          description: NVS reset action queued.
         "401":
           description: Missing or invalid admin bearer token.
         "404":
@@ -555,26 +527,6 @@ paths:
           description: Device not found.
         "500":
           description: Action could not be queued.
-  /api/v1/admin/devices/reset-nvs:
-    post:
-      tags: [Devices]
-      operationId: queueNVSResetByDeviceID
-      summary: Queue NVS reset using a query-based device ID
-      security:
-        - adminBearer: []
-      parameters:
-        - $ref: "#/components/parameters/AdminDeviceID"
-      responses:
-        "204":
-          description: NVS reset queued, not confirmed applied.
-        "400":
-          description: Invalid device ID.
-        "401":
-          description: Missing or invalid admin bearer token.
-        "404":
-          description: Device not found.
-        "500":
-          description: Action could not be queued.
   /api/v1/devices/heartbeat:
     post:
       tags:
@@ -623,13 +575,6 @@ paths:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/DeviceConfigAction"
-                  - type: object
-                    required: [resetNvs]
-                    additionalProperties: false
-                    properties:
-                      resetNvs:
-                        type: boolean
-                        const: true
                   - type: object
                     required: [releaseCredentials]
                     additionalProperties: false
@@ -944,7 +889,6 @@ paths:
         - customerCookie: []
       description: |
         Requires exact Origin and X-CSRF-Token; device_id is a query parameter.
-        Factory reset is excluded and uses the enrollment-gated reset-nvs route.
         Wi-Fi passwords are delivered only through the authenticated device
         configuration endpoint.
       parameters:
@@ -962,17 +906,6 @@ paths:
         "404": {description: Device is not owned by this customer.}
         "403": {description: Origin or CSRF validation failed.}
         "503": {description: Device action storage unavailable.}
-  /api/v1/customer/devices/reset-nvs:
-    post:
-      tags: [Devices]
-      summary: Queue a factory reset for an owned device
-      security:
-        - customerCookie: []
-      description: Requires exact Origin and X-CSRF-Token. Reset removes runtime credentials and Wi-Fi.
-      responses:
-        "204": {description: Reset queued, not confirmed applied.}
-        "404": {description: Device is not owned by this customer.}
-        "503": {description: Enrollment readiness is disabled.}
   /api/v1/customer/claims/status:
     post:
       tags: [Devices]

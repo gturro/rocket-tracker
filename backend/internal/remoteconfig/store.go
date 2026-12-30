@@ -102,11 +102,6 @@ func ParsePayload(raw []byte) (json.RawMessage, error) {
 				return nil, errors.New("brightness must be between 0 and 255")
 			}
 			return json.RawMessage(fmt.Sprintf(`{"brightness":%d}`, brightness)), nil
-		case "resetNvs":
-			if !bytes.Equal(bytes.TrimSpace(value), []byte("true")) {
-				return nil, errors.New("resetNvs must be true")
-			}
-			return json.RawMessage(`{"resetNvs":true}`), nil
 		case "timezone":
 			var action struct {
 				Name      string `json:"name"`
@@ -240,10 +235,6 @@ func validLocalTime(value string) bool {
 func (s *Store) SetBrightness(ctx context.Context, deviceID string, brightness int) error {
 	payload := json.RawMessage(fmt.Sprintf(`{"brightness":%d}`, brightness))
 	return s.Publish(ctx, deviceID, payload)
-}
-
-func (s *Store) SetResetNVS(ctx context.Context, deviceID string) error {
-	return s.Publish(ctx, deviceID, json.RawMessage(`{"resetNvs":true}`))
 }
 
 func (s *Store) CreateDevice(ctx context.Context, deviceID string, displayName *string) error {

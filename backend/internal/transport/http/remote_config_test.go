@@ -72,7 +72,7 @@ func TestRemoteConfigHeartbeatAndOneTimeConsumption(t *testing.T) {
 	}
 }
 
-func TestResetAndAuthorization(t *testing.T) {
+func TestConfigDeviceAuthorization(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")
 	if err != nil {
@@ -96,7 +96,7 @@ func TestResetAndAuthorization(t *testing.T) {
 	}
 	h := NewRouter(db)
 	actions := remoteconfig.NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
 		t.Fatal(err)
 	}
 	h = NewRouter(db)
@@ -105,8 +105,8 @@ func TestResetAndAuthorization(t *testing.T) {
 		t.Fatalf("device-b config: %d %s", w.Code, w.Body)
 	}
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", tokenA); w.Code != http.StatusOK ||
-		w.Body.String() != `{"resetNvs":true}` {
-		t.Fatalf("device-a reset config: status=%d body=%q", w.Code, w.Body.String())
+		w.Body.String() != `{"brightness":128}` {
+		t.Fatalf("device-a config: status=%d body=%q", w.Code, w.Body.String())
 	}
 }
 
@@ -158,12 +158,20 @@ func TestAdminConfigEndpoints(t *testing.T) {
 		w.Body.String() != `{"brightness":192}` {
 		t.Fatalf("consume brightness: status=%d body=%q", w.Code, w.Body.String())
 	}
-	if w := request(http.MethodPost, "/api/v1/admin/devices/device-a/reset-nvs", "admin-secret", ""); w.Code != http.StatusNoContent {
-		t.Fatalf("reset endpoint: %d %s", w.Code, w.Body)
+	for _, path := range []string{
+		"/api/v1/admin/devices/device-a/reset-nvs",
+		"/api/v1/admin/devices/device-a/config/reset-nvs",
+		"/api/v1/admin/devices/reset-nvs?device_id=device-a",
+	} {
+		if w := request(http.MethodPost, path, "admin-secret", ""); w.Code != http.StatusNotFound {
+			t.Fatalf("removed endpoint %s: %d %s", path, w.Code, w.Body)
+		}
 	}
-	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", deviceToken); w.Code != http.StatusOK ||
-		w.Body.String() != `{"resetNvs":true}` {
-		t.Fatalf("consume reset: status=%d body=%q", w.Code, w.Body.String())
+	if w := request(http.MethodPut, "/api/v1/admin/devices/device-a/config", "admin-secret", `{"resetNvs":true}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("prohibited action: %d %s", w.Code, w.Body)
+	}
+	if actions.Pending("device-a") {
+		t.Fatal("prohibited action was queued")
 	}
 	for _, payload := range []string{
 		`{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`,

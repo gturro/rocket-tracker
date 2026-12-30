@@ -73,8 +73,8 @@ A pending remote action is a one-row-per-device queue entry containing exactly
 one supported action: daytime `brightness` (0–255), `timezone` (IANA name and
 POSIX rule), `timeFormat` (`12-hour` or `24-hour`), `dateFormat` (`DD/MM`,
 `MM/DD`, or `YYYY-MM-DD`), `nightBrightness` (enabled flag, distinct local
-`HH:MM` start/end times, and brightness 0–255), `wifi` (SSID and password), or
-`resetNvs: true`. The SQLite row is durable state and is rehydrated into a
+`HH:MM` start/end times, and brightness 0–255), or `wifi` (SSID and password).
+The SQLite row is durable state and is rehydrated into a
 process-local in-memory cache at API startup. The heartbeat lookup checks only
 that cache. The config endpoint consumes the payload and removes both its cache
 entry and SQLite row. Replacing an action for a device replaces its existing

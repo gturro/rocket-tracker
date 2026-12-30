@@ -146,7 +146,7 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	resetThroughConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, `{"resetNvs":true}`,
 		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
 	if resetThroughConfig.Code != http.StatusBadRequest || actions.Pending("owned-device") {
-		t.Fatalf("factory reset bypassed enrollment gate: status=%d pending=%v body=%s",
+		t.Fatalf("prohibited action accepted: status=%d pending=%v body=%s",
 			resetThroughConfig.Code, actions.Pending("owned-device"), resetThroughConfig.Body)
 	}
 
@@ -197,8 +197,8 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	}
 	reset := request(http.MethodPost, "/api/v1/customer/devices/reset-nvs?"+query, "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")
-	if reset.Code != http.StatusServiceUnavailable {
-		t.Fatalf("factory reset was allowed without re-enrollment support: status=%d body=%s", reset.Code, reset.Body)
+	if reset.Code != http.StatusNotFound {
+		t.Fatalf("removed endpoint: status=%d body=%s", reset.Code, reset.Body)
 	}
 	loggedOut := request(http.MethodPost, "/api/v1/customer/auth/sign-out", "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")

@@ -499,15 +499,6 @@ func (a *api) customerSetDeviceConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(normalized, &fields); err != nil {
-		writeError(w, http.StatusInternalServerError, "device configuration could not be validated")
-		return
-	}
-	if _, isReset := fields["resetNvs"]; isReset {
-		writeError(w, http.StatusBadRequest, "use the reset-nvs endpoint for factory reset")
-		return
-	}
 	user, _ := customerUser(r)
 	if a.actions == nil {
 		writeError(w, http.StatusServiceUnavailable, "device actions unavailable")
@@ -518,30 +509,6 @@ func (a *api) customerSetDeviceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "device configuration could not be queued")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *api) customerResetNVS(w http.ResponseWriter, r *http.Request) {
-	if !requireEmptyBody(w, r) {
-		return
-	}
-	deviceID, ok := adminDeviceID(r)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "a valid device_id is required")
-		return
-	}
-	user, _ := customerUser(r)
-	if a.actions == nil {
-		writeError(w, http.StatusServiceUnavailable, "device actions unavailable")
-		return
-	}
-	if err := a.actions.PublishOwned(r.Context(), user.ID, deviceID, json.RawMessage(`{"resetNvs":true}`)); errors.Is(err, repository.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "device not found")
-		return
-	} else if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "reset could not be queued")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

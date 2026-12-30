@@ -65,8 +65,8 @@ provider credentials.
   `{"dateFormat":"DD/MM"}`, `{"dateFormat":"MM/DD"}`, or
   `{"dateFormat":"YYYY-MM-DD"}`,
   `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":32}}`,
-  `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`, and
-  `{"resetNvs":true}`. Only one action is returned per response.
+  `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`.
+  Only one action is returned per response.
 - `POST /api/v1/devices/{device_id}/heartbeat` — legacy compatibility route;
   the bearer token must match the path device
 - `POST /api/v1/testlaunch/time` — device bearer token required; send
@@ -74,16 +74,12 @@ provider credentials.
   for testing. The override is shared by devices in the API process, is
   discarded on restart, and does not change the stored schedule.
 - `PUT /api/v1/admin/devices/{device_id}/config` — `Bearer <ADMIN_API_TOKEN>`
-  admin authorization; accepts exactly one supported configuration action or
-  `{"resetNvs":true}`
+  admin authorization; accepts exactly one supported configuration action
 - `PUT /api/v1/admin/devices/{device_id}/brightness` — admin authorization;
   accepts `{"brightness":N}` with `N` from 0 through 255
-- `POST /api/v1/admin/devices/{device_id}/reset-nvs` — admin authorization;
-  queues `{"resetNvs":true}`
 - `PUT /api/v1/customer/devices/config?device_id=...` — customer session,
   exact dashboard Origin, and CSRF token required; queues one supported
-  firmware configuration action for an owned device. Factory reset remains
-  on the enrollment-gated reset endpoint.
+  firmware configuration action for an owned device.
 
 Timezone names must resolve as IANA zones; the POSIX rule is passed to the
 device and must be non-empty ASCII without whitespace. Night schedule times
@@ -199,15 +195,9 @@ deletion, and credential management remain backend-only:
 - `DELETE /api/v1/admin/credentials?device_id=...&credential_id=...` and
   `POST /api/v1/admin/credentials/revoke-all?device_id=...` — revoke active
   credentials.
-- `PUT /api/v1/admin/devices/brightness?device_id=...` and
-  `POST /api/v1/admin/devices/reset-nvs?device_id=...` — queue actions using
-  query-based IDs so Unicode and URL-special characters cannot change the
+- `PUT /api/v1/admin/devices/brightness?device_id=...` — queue brightness using
+  a query-based ID so Unicode and URL-special characters cannot change the
   target device.
-
-Factory reset removes runtime credentials and Wi-Fi while retaining the factory
-identity; it does not release ownership. Complete the release protocol before
-resetting a device that must be transferred. The customer reset route is
-disabled until enrollment readiness is enabled.
 
 Device IDs retain the registration constraints: 1–96 UTF-8 bytes, no leading
 or trailing whitespace, and no control characters. Duplicate registration
