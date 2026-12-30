@@ -2,7 +2,6 @@ package http
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -78,7 +77,7 @@ func (a *api) enrollmentChallenge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "challenge unavailable")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"challenge_id": id, "nonce": nonce, "expires_in_seconds": 300, "protocol": "1"})
+	writeJSON(w, http.StatusCreated, map[string]any{"challenge_id": id, "nonce": nonce, "expires_in_seconds": 300, "protocol": "2"})
 }
 
 func (a *api) requireEnrollmentEnabled(next http.Handler) http.Handler {
@@ -97,7 +96,7 @@ func (a *api) enrollmentStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(req.Signature)
-	if err != nil || len(signature) != ed25519.SignatureSize {
+	if err != nil || len(signature) != 64 {
 		writeError(w, http.StatusUnauthorized, "invalid proof")
 		return
 	}
@@ -105,12 +104,27 @@ func (a *api) enrollmentStart(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(w, http.StatusUnauthorized, "invalid proof")
+	case errors.Is(err, repository.ErrEnrollmentExpired):
+		writeError(w, http.StatusGone, "enrollment expired")
 	case errors.Is(err, repository.ErrConflict):
 		writeError(w, http.StatusConflict, "enrollment conflict")
 	case err != nil:
 		writeError(w, http.StatusBadRequest, "invalid enrollment")
 	default:
-		writeJSON(w, http.StatusCreated, status)
+		expiresAt, err := time.Parse(time.RFC3339Nano, status.ExpiresAt)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "enrollment unavailable")
+			return
+		}
+		remaining := int(time.Until(expiresAt).Seconds())
+		if remaining < 1 {
+			writeError(w, http.StatusGone, "enrollment expired")
+			return
+		}
+		writeJSON(w, http.StatusCreated, struct {
+			*repository.EnrollmentStatus
+			ExpiresInSeconds int `json:"expires_in_seconds"`
+		}{status, remaining})
 	}
 }
 
@@ -149,6 +163,8 @@ func (a *api) enrollmentAck(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(w, http.StatusUnauthorized, "invalid acknowledgment")
+	case errors.Is(err, repository.ErrEnrollmentExpired):
+		writeError(w, http.StatusGone, "enrollment expired")
 	case errors.Is(err, repository.ErrConflict):
 		writeError(w, http.StatusConflict, "acknowledgment conflict")
 	case err != nil:
@@ -420,7 +436,7 @@ func (a *api) adminRegisterFactory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(req.PublicKey)
-	if err != nil || len(publicKey) != ed25519.PublicKeySize {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid public key")
 		return
 	}

@@ -88,7 +88,9 @@ invalidates pending credential escrow and must be handled as a failed enrollment
 
 Administrative routes include `POST /api/v1/admin/factory-devices` and
 `GET|POST /api/v1/admin/invitations`; resend and revoke are also available.
-Factory public keys are Ed25519 keys encoded as raw base64url. Customer
+Factory public keys are uncompressed SEC1 P-256 points (65 bytes, beginning
+with `04`), encoded as unpadded base64url. The P-256 migration requires an
+empty factory registry and fails without deleting existing records. Customer
 sessions are issued by `POST /api/v1/customer/auth/sign-in`; customer
 credentials are accepted only for the customer role and mutations require an
 exact `Origin` and `X-CSRF-Token`. Session refresh/logout routes are
@@ -98,6 +100,22 @@ exact `Origin` and `X-CSRF-Token`. Session refresh/logout routes are
 `POST /api/v1/customer/claims/status` and `/claims` with a one-time
 enrollment code. Customer devices and actions are scoped to the authenticated
 owner.
+
+Enrollment protocol `2` signs the UTF-8 bytes
+`enrollment-v2\n{factory_id}\n{challenge_id}\n{nonce}\nenroll\n2\n{verifier}`
+with ECDSA P-256 and SHA-256. The signature is the 64-byte big-endian
+`r || s` representation encoded as unpadded base64url. The device persists
+its random 32-byte verifier before requesting a challenge, then submits
+`factory_id`, `challenge_id`, `nonce`, `action` (`enroll`), `protocol` (`2`),
+`verifier`, and `signature` to `/start`. The start response includes
+`expires_in_seconds` and `poll_interval_seconds`. Polling uses `/poll` with
+`enrollment_id` and `verifier`; when `state` is `credentials_pending`, the
+response includes `device_id`, `api.token`, and `mqtt.username`/`mqtt.password`.
+The device uses its configured `MQTT_SUBSCRIBE_TOPIC`, durably stores the
+credentials, and sends `/ack` with `enrollment_id`, `verifier`, and
+`api.token`. Acknowledgment returns `state: active`. The API credential
+cannot authenticate before acknowledgment. An expired start or pending
+acknowledgment returns HTTP 410, requiring a new verifier and enrollment.
 
 Invitation delivery requires `RESEND_API_KEY` and
 `INVITATION_PUBLIC_URL` as an HTTPS origin. `RESEND_FROM` optionally selects

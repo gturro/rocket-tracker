@@ -2,8 +2,10 @@ package repository
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"testing"
 
@@ -20,11 +22,12 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	defer db.Close()
 	store := New(db)
 
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	factoryID := "factory-test"
+	publicKey := elliptic.Marshal(elliptic.P256(), privateKey.X, privateKey.Y)
 	if _, err := store.RegisterFactoryDevice(ctx, factoryID, publicKey); err != nil {
 		t.Fatal(err)
 	}
@@ -37,11 +40,28 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier := base64.RawURLEncoding.EncodeToString(verifierBytes)
-	message := []byte(factoryID + "\n" + challengeID + "\n" + nonce + "\nenroll\n1")
-	signature := ed25519.Sign(privateKey, message)
-	start, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "1", verifier, signature)
+	signature := signEnrollment(t, privateKey, factoryID, challengeID, nonce, verifier)
+	otherVerifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	wrongKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
+	}
+	wrongSignature := signEnrollment(t, wrongKey, factoryID, challengeID, nonce, verifier)
+	if _, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "2", verifier, wrongSignature); err != ErrNotFound {
+		t.Fatalf("wrong factory key: %v", err)
+	}
+	if _, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "1", verifier, signature); err == nil {
+		t.Fatal("accepted obsolete protocol")
+	}
+	if _, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "2", otherVerifier, signature); err != ErrNotFound {
+		t.Fatalf("substituted verifier: %v", err)
+	}
+	start, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "2", verifier, signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartEnrollment(ctx, factoryID, challengeID, nonce, "enroll", "2", verifier, signature); err != ErrConflict {
+		t.Fatalf("replayed challenge: %v", err)
 	}
 	if start.Code == "" {
 		t.Fatal("start did not return a code")
@@ -51,9 +71,8 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retryMessage := []byte(factoryID + "\n" + retryChallengeID + "\n" + retryNonce + "\nenroll\n1")
-	retrySignature := ed25519.Sign(privateKey, retryMessage)
-	retried, err := store.StartEnrollment(ctx, factoryID, retryChallengeID, retryNonce, "enroll", "1", verifier, retrySignature)
+	retrySignature := signEnrollment(t, privateKey, factoryID, retryChallengeID, retryNonce, verifier)
+	retried, err := store.StartEnrollment(ctx, factoryID, retryChallengeID, retryNonce, "enroll", "2", verifier, retrySignature)
 	if err != nil || retried.EnrollmentID != start.EnrollmentID || retried.Code != start.Code {
 		t.Fatalf("idempotent enrollment retry = %+v, %v", retried, err)
 	}
@@ -74,12 +93,33 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	if status.State != "claimed" {
 		t.Fatalf("state = %q", status.State)
 	}
+	claimedChallenge, claimedNonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedSignature := signEnrollment(t, privateKey, factoryID, claimedChallenge, claimedNonce, verifier)
+	retried, err = store.StartEnrollment(ctx, factoryID, claimedChallenge, claimedNonce, "enroll", "2", verifier, claimedSignature)
+	if err != nil || retried.EnrollmentID != start.EnrollmentID || retried.Code != start.Code || retried.State != "claimed" {
+		t.Fatalf("retry after claim = %+v, %v", retried, err)
+	}
 	status, delivery, err := store.PollEnrollment(ctx, start.EnrollmentID, verifier)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if status.State != "credentials_pending" || delivery == nil || delivery.API.Token == "" {
 		t.Fatalf("poll = %+v delivery=%+v err=%v", status, delivery, err)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != ErrNotFound {
+		t.Fatalf("pending credential authenticated: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enrollments SET expires_at='2000-01-01T00:00:00Z' WHERE id=?`, start.EnrollmentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, start.EnrollmentID, verifier, delivery.API.Token); err != ErrEnrollmentExpired {
+		t.Fatalf("expired acknowledgment: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enrollments SET expires_at=? WHERE id=?`, start.ExpiresAt, start.EnrollmentID); err != nil {
+		t.Fatal(err)
 	}
 	status, err = store.AcknowledgeEnrollment(ctx, start.EnrollmentID, verifier, delivery.API.Token)
 	if err != nil {
@@ -88,6 +128,40 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	if status.State != "active" {
 		t.Fatalf("ack state = %q", status.State)
 	}
+	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != nil {
+		t.Fatalf("active credential rejected: %v", err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, start.EnrollmentID, verifier, otherVerifier); err != ErrNotFound {
+		t.Fatalf("ack accepted substituted token: %v", err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, start.EnrollmentID, verifier, delivery.API.Token); err != nil {
+		t.Fatalf("ack retry: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enrollments SET expires_at='2000-01-01T00:00:00Z' WHERE id=?`, start.EnrollmentID); err != nil {
+		t.Fatal(err)
+	}
+	expiredChallenge, expiredNonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredSignature := signEnrollment(t, privateKey, factoryID, expiredChallenge, expiredNonce, verifier)
+	if _, err := store.StartEnrollment(ctx, factoryID, expiredChallenge, expiredNonce, "enroll", "2", verifier, expiredSignature); err != ErrEnrollmentExpired {
+		t.Fatalf("expired enrollment retry: %v", err)
+	}
+}
+
+func signEnrollment(t *testing.T, key *ecdsa.PrivateKey, factoryID, challengeID, nonce, verifier string) []byte {
+	t.Helper()
+	message := []byte("enrollment-v2\n" + factoryID + "\n" + challengeID + "\n" + nonce + "\nenroll\n2\n" + verifier)
+	digest := sha256.Sum256(message)
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := make([]byte, 64)
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	return signature
 }
 
 func TestInvitationRequiresSuccessfulDeliveryAndAcceptsOnlyOnce(t *testing.T) {
