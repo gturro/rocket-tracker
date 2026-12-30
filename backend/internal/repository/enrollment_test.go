@@ -31,8 +31,13 @@ func TestEnrollmentEndToEnd(t *testing.T) {
 	}
 	factoryID := "factory-test"
 	publicKey := elliptic.Marshal(elliptic.P256(), privateKey.X, privateKey.Y)
-	if _, err := store.RegisterFactoryDevice(ctx, factoryID, publicKey); err != nil {
+	deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, publicKey)
+	if err != nil {
 		t.Fatal(err)
+	}
+	initial, err := store.InitialDeviceConfiguration(ctx, deviceID)
+	if err != nil || initial == nil || initial.Status != "assumed" {
+		t.Fatalf("factory device initial configuration: %+v, %v", initial, err)
 	}
 	challengeID, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
 	if err != nil {

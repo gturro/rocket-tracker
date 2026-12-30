@@ -67,6 +67,10 @@ provider credentials.
   `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":32}}`,
   `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`.
   Only one action is returned per response.
+- `GET /api/v1/devices/initial-config` — own device token required; returns
+  the initial template for a newly registered device, or `204` for devices
+  registered before this feature. This endpoint is repeatable and does not
+  consume a queued action.
 - `POST /api/v1/devices/{device_id}/heartbeat` — legacy compatibility route;
   the bearer token must match the path device
 - `POST /api/v1/testlaunch/time` — device bearer token required; send
@@ -80,6 +84,21 @@ provider credentials.
 - `PUT /api/v1/customer/devices/config?device_id=...` — customer session,
   exact dashboard Origin, and CSRF token required; queues one supported
   firmware configuration action for an owned device.
+- `GET /api/v1/customer/devices/initial-config?device_id=...` — returns the
+  initial template for an owned device. Administrators can use
+  `GET /api/v1/admin/devices/initial-config?device_id=...`.
+
+Initial templates use the firmware defaults for brightness, timezone, time and
+date formats, and night brightness. Their `status` is `assumed`: the API has
+not verified that the device fetched or applied the template, and subsequent
+queued changes do not update it. Existing devices are not backfilled. After
+enrollment acknowledgment, compatible firmware must fetch and apply the
+template itself; the existing firmware and dashboard need separate updates.
+The template's field names follow the API configuration action schema, not
+necessarily the representation used internally by firmware. In particular,
+the current firmware uses `timezone.posix`, `12h`/`24h`, and `nightMode`;
+integration must map `posixRule`, `12-hour`/`24-hour`, and
+`nightBrightness` accordingly.
 
 Timezone names must resolve as IANA zones; the POSIX rule is passed to the
 device and must be non-empty ASCII without whitespace. Night schedule times

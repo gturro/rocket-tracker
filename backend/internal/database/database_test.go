@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 10,
+		"SELECT COUNT(*) FROM schema_migrations": 11,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -89,6 +89,47 @@ func TestProhibitedActionMigration(t *testing.T) {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_device_actions WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
 			t.Errorf("%s action: got %d, want %d, error %v", device, count, want, err)
 		}
+	}
+}
+
+func TestInitialConfigurationMigrationDoesNotBackfillExistingDevices(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		DROP TRIGGER initialize_device_configuration;
+		DROP TABLE device_initial_configurations;
+		DELETE FROM schema_migrations WHERE version='011_device_initial_configuration.sql';
+		INSERT INTO devices(id,created_at,updated_at) VALUES('existing','now','now');`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO devices(id,created_at,updated_at) VALUES('new','now','now')`); err != nil {
+		t.Fatal(err)
+	}
+	for device, want := range map[string]int{"existing": 0, "new": 1} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_initial_configurations WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
+			t.Errorf("%s template: got %d, want %d, error %v", device, count, want, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM devices WHERE id='new'`); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_initial_configurations WHERE device_id='new'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("deleted device template: count=%d err=%v", count, err)
 	}
 }
 

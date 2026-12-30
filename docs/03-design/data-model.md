@@ -82,6 +82,11 @@ pending payload. Wi-Fi passwords are part of the persisted action payload, so
 database files and backups must be access-controlled; this queue does not
 encrypt payloads at rest.
 
+New device registrations also create a durable initial configuration template.
+It is a separate, repeatable read and is not a pending action. The template is
+an assumption, not a report of current or successfully applied settings; it is
+not updated when actions are queued. Existing devices are not backfilled.
+
 ### Rocket configuration and planned event sequence
 
 A rocket configuration identifies a rocket type and supplies countdown

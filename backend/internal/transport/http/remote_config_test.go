@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,6 +108,92 @@ func TestConfigDeviceAuthorization(t *testing.T) {
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", tokenA); w.Code != http.StatusOK ||
 		w.Body.String() != `{"brightness":128}` {
 		t.Fatalf("device-a config: status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+
+func TestInitialConfigDeviceAndAdminAccess(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	if err := store.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := store.IssueDeviceToken(ctx, "device-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewRouterWithActions(db, nil, remoteconfig.NewStore(db), "admin-secret")
+	device := requestDevice(t, h, http.MethodGet, "/api/v1/devices/initial-config", token)
+	if device.Code != http.StatusOK || device.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("device initial configuration: status=%d body=%s", device.Code, device.Body)
+	}
+	var response struct {
+		Status        string `json:"status"`
+		Configuration struct {
+			Brightness int `json:"brightness"`
+			Timezone   struct {
+				Name      string `json:"name"`
+				POSIXRule string `json:"posixRule"`
+			} `json:"timezone"`
+			TimeFormat      string `json:"timeFormat"`
+			DateFormat      string `json:"dateFormat"`
+			NightBrightness struct {
+				Enabled    bool   `json:"enabled"`
+				Start      string `json:"start"`
+				End        string `json:"end"`
+				Brightness int    `json:"brightness"`
+			} `json:"nightBrightness"`
+		} `json:"configuration"`
+	}
+	if err := json.Unmarshal(device.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	config := response.Configuration
+	if response.Status != "assumed" || config.Brightness != 128 || config.Timezone.Name != "Europe/Madrid" ||
+		config.Timezone.POSIXRule != "CET-1CEST,M3.5.0/2,M10.5.0/3" ||
+		config.TimeFormat != "12-hour" || config.DateFormat != "DD/MM" || config.NightBrightness.Enabled ||
+		config.NightBrightness.Start != "22:00" || config.NightBrightness.End != "07:00" ||
+		config.NightBrightness.Brightness != 32 {
+		t.Fatalf("unexpected template: %+v", response)
+	}
+	var envelope struct {
+		Configuration map[string]json.RawMessage `json:"configuration"`
+	}
+	if err := json.Unmarshal(device.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range envelope.Configuration {
+		action, err := json.Marshal(map[string]json.RawMessage{name: value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteconfig.ParsePayload(action); err != nil {
+			t.Fatalf("template field %s is not a valid configuration action: %v", name, err)
+		}
+	}
+	admin := requestDevice(t, h, http.MethodGet, "/api/v1/admin/devices/initial-config?device_id=device-a", "admin-secret")
+	if admin.Code != http.StatusOK || admin.Body.String() != device.Body.String() {
+		t.Fatalf("admin initial configuration: status=%d body=%s", admin.Code, admin.Body)
+	}
+	retry := requestDevice(t, h, http.MethodGet, "/api/v1/devices/initial-config", token)
+	if retry.Code != http.StatusOK || retry.Body.String() != device.Body.String() {
+		t.Fatalf("configuration retry: status=%d body=%s", retry.Code, retry.Body)
+	}
+	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/initial-config", "invalid"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized device: status=%d", w.Code)
+	}
+	if w := requestDevice(t, h, http.MethodGet, "/api/v1/admin/devices/initial-config?device_id=missing", "admin-secret"); w.Code != http.StatusNotFound {
+		t.Fatalf("missing device: status=%d", w.Code)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM device_initial_configurations WHERE device_id=?`, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/initial-config", token); w.Code != http.StatusNoContent {
+		t.Fatalf("legacy device: status=%d body=%s", w.Code, w.Body)
 	}
 }
 

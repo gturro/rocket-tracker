@@ -122,6 +122,20 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	}
 
 	query := url.Values{"device_id": {"owned-device"}}.Encode()
+	initial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", ownerSession.Token, "", "")
+	if initial.Code != http.StatusOK || initial.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(initial.Body.String(), `"status":"assumed"`) ||
+		!strings.Contains(initial.Body.String(), `"brightness":128`) {
+		t.Fatalf("owned initial configuration: status=%d body=%s", initial.Code, initial.Body)
+	}
+	otherInitial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?device_id=another-device", "", ownerSession.Token, "", "")
+	if otherInitial.Code != http.StatusNotFound {
+		t.Fatalf("cross-owner initial configuration: status=%d body=%s", otherInitial.Code, otherInitial.Body)
+	}
+	anonymousInitial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", "", "", "")
+	if anonymousInitial.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous initial configuration: status=%d", anonymousInitial.Code)
+	}
 	renamed := request(http.MethodPatch, "/api/v1/customer/devices?"+query, `{"display_name":"Desk"}`,
 		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
 	if renamed.Code != http.StatusOK || !strings.Contains(renamed.Body.String(), `"display_name":"Desk"`) {

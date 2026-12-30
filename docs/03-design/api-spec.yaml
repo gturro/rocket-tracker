@@ -239,6 +239,25 @@ paths:
           description: Device not found.
         "500":
           description: Configuration storage unavailable.
+  /api/v1/admin/devices/initial-config:
+    get:
+      tags: [Devices]
+      summary: Retrieve a device's initial configuration template
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "200":
+          description: Assumed initial template, not confirmed current settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No template exists for this older device.}
+        "401": {description: Missing or invalid administrator credentials.}
+        "404": {description: Device not found.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/admin/devices/{device_id}/brightness:
     put:
       tags:
@@ -527,6 +546,27 @@ paths:
           description: Device not found.
         "500":
           description: Action could not be queued.
+  /api/v1/devices/initial-config:
+    get:
+      tags: [Devices]
+      summary: Retrieve this device's initial configuration template
+      description: |
+        After enrollment acknowledgment, compatible firmware may fetch and
+        apply this repeatable template. It is not a pending action and does
+        not confirm successful application. Devices registered before the
+        template feature have no template.
+      security:
+        - deviceBearer: []
+      responses:
+        "200":
+          description: Assumed initial template.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No initial template exists.}
+        "401": {description: Missing or invalid device credentials.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/devices/heartbeat:
     post:
       tags:
@@ -870,6 +910,26 @@ paths:
       responses:
         "200": {description: Updated device.}
         "404": {description: Device is not owned by this customer.}
+  /api/v1/customer/devices/initial-config:
+    get:
+      tags: [Devices]
+      summary: Retrieve an owned device's initial configuration template
+      description: The template is assumed, not confirmed or kept in sync with later actions.
+      security:
+        - customerCookie: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "200":
+          description: Assumed initial template.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No template exists for this older device.}
+        "401": {description: Missing or expired customer session.}
+        "404": {description: Device is not owned by this customer.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/customer/devices/brightness:
     put:
       tags: [Devices]
@@ -1023,6 +1083,46 @@ components:
       scheme: bearer
       description: Per-device token provisioned by the operator CLI.
   schemas:
+    InitialDeviceConfiguration:
+      type: object
+      additionalProperties: false
+      required: [status, configuration]
+      properties:
+        status:
+          type: string
+          const: assumed
+          description: The device has not confirmed application of the template.
+        configuration:
+          type: object
+          additionalProperties: false
+          required: [brightness, timezone, timeFormat, dateFormat, nightBrightness]
+          properties:
+            brightness:
+              type: integer
+              minimum: 0
+              maximum: 255
+            timezone:
+              type: object
+              additionalProperties: false
+              required: [name, posixRule]
+              properties:
+                name: {type: string}
+                posixRule: {type: string}
+            timeFormat:
+              type: string
+              enum: ["12-hour", "24-hour"]
+            dateFormat:
+              type: string
+              enum: ["DD/MM", "MM/DD", "YYYY-MM-DD"]
+            nightBrightness:
+              type: object
+              additionalProperties: false
+              required: [enabled, start, end, brightness]
+              properties:
+                enabled: {type: boolean}
+                start: {type: string, pattern: '^\d{2}:\d{2}$'}
+                end: {type: string, pattern: '^\d{2}:\d{2}$'}
+                brightness: {type: integer, minimum: 0, maximum: 255}
     DeviceConfigAction:
       oneOf:
         - type: object
