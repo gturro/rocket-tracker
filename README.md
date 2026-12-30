@@ -152,8 +152,13 @@ Active enrollments and ownership are not affected.
 Release requires compatible firmware and is disabled by default; set
 `DEVICE_RELEASE_ENABLED=true` only after deploying firmware implementing this
 protocol. The owner calls `POST /api/v1/customer/devices/release?device_id=...`
-with the normal customer mutation protections. The API returns a `release_id`
-and retains ownership and credentials while the device is offline. Heartbeats
+with the normal customer mutation protections, or an administrator calls
+`POST /api/v1/admin/devices/release?device_id=...` with an admin bearer token.
+Both require an empty body, an unrevoked factory identity and an active device
+credential. Administrators may also release unowned devices; pending enrollments
+can be cancelled separately. New enrollment and claims are blocked while a
+release is pending. The API returns a `release_id` and retains
+ownership and credentials while the device is offline. Heartbeats
 indicate pending configuration and `/api/v1/devices/config` repeatedly returns
 `{"releaseCredentials":"<release_id>"}` until release is acknowledged.
 The device must persist the release ID, erase its API and MQTT credentials

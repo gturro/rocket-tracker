@@ -261,6 +261,13 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 	if err := tx.QueryRowContext(ctx, `SELECT stable_device_id FROM factory_devices WHERE factory_id=?`, factoryID).Scan(&stableDeviceID); err != nil {
 		return nil, notFound(err)
 	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableDeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
+	}
 	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableDeviceID)
 	if err != nil {
 		return nil, err
@@ -429,6 +436,13 @@ func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, _ bool
 	if owned {
 		return nil, ErrConflict
 	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
+	}
 	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableID)
 	if err != nil {
 		return nil, err
@@ -585,10 +599,10 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 		return nil, err
 	}
 	defer tx.Rollback()
-	var state, expires string
+	var state, expires, stableID string
 	var credentialID sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT state,expires_at,credential_id FROM enrollments WHERE id=? AND verifier_hash=?`, enrollmentID, verifierHash[:]).
-		Scan(&state, &expires, &credentialID)
+	err = tx.QueryRowContext(ctx, `SELECT state,expires_at,credential_id,stable_device_id FROM enrollments WHERE id=? AND verifier_hash=?`, enrollmentID, verifierHash[:]).
+		Scan(&state, &expires, &credentialID, &stableID)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -615,6 +629,13 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 	}
 	if !expiry.After(time.Now()) {
 		return nil, ErrEnrollmentExpired
+	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)

@@ -15,37 +15,57 @@ import (
 )
 
 func (s *Store) RequestDeviceRelease(ctx context.Context, userID, deviceID string) (string, error) {
+	return s.requestDeviceRelease(ctx, userID, deviceID, false)
+}
+
+func (s *Store) RequestAdminDeviceRelease(ctx context.Context, deviceID string) (string, error) {
+	return s.requestDeviceRelease(ctx, "", deviceID, true)
+}
+
+func (s *Store) requestDeviceRelease(ctx context.Context, userID, deviceID string, admin bool) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
+	var ownerID sql.NullString
+	var hasFactoryIdentity, hasCredential bool
+	err = tx.QueryRowContext(ctx, `SELECT o.owner_user_id,
+		EXISTS(SELECT 1 FROM factory_devices f WHERE f.stable_device_id=d.id AND f.revoked_at IS NULL),
+		EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL
+			AND NOT EXISTS(SELECT 1 FROM enrollments e WHERE e.credential_id=c.id AND e.state!='active'))
+		FROM devices d LEFT JOIN device_ownership o ON o.device_id=d.id
+		WHERE d.id=? AND (? OR o.owner_user_id=?)`,
+		deviceID, admin, userID).Scan(&ownerID, &hasFactoryIdentity, &hasCredential)
+	if err != nil {
+		return "", notFound(err)
+	}
 	var existing string
-	err = tx.QueryRowContext(ctx, `SELECT r.id FROM device_releases r
-		JOIN device_ownership o ON o.device_id=r.device_id AND o.owner_user_id=r.owner_user_id
-		WHERE r.device_id=? AND r.owner_user_id=? AND r.completed_at IS NULL`, deviceID, userID).Scan(&existing)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM device_releases
+		WHERE device_id=? AND owner_user_id IS ? AND completed_at IS NULL`, deviceID, ownerID).Scan(&existing)
 	if err == nil {
 		return existing, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
+	if !hasFactoryIdentity || !hasCredential {
+		return "", ErrConflict
+	}
 	id := uuid.NewString()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	result, err := tx.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
-		SELECT ?,device_id,owner_user_id,? FROM device_ownership WHERE device_id=? AND owner_user_id=?`,
-		id, now, deviceID, userID)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		VALUES(?,?,?,?)`, id, deviceID, ownerID, now); err != nil {
 		return "", err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if n != 1 {
-		return "", ErrNotFound
 	}
 	return id, tx.Commit()
+}
+
+func pendingDeviceReleaseTx(ctx context.Context, tx *sql.Tx, deviceID string) (bool, error) {
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM device_releases WHERE device_id=? AND completed_at IS NULL)`, deviceID).Scan(&pending)
+	return pending, err
 }
 
 func (s *Store) PendingDeviceRelease(ctx context.Context, deviceID string) (string, error) {
@@ -70,12 +90,12 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 	defer tx.Rollback()
 	var publicKey []byte
 	var deviceID, expires string
-	var consumed, revoked, completed sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT f.public_key,f.stable_device_id,f.revoked_at,c.expires_at,c.consumed_at,r.completed_at
+	var consumed, revoked, completed, releaseOwner sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT f.public_key,f.stable_device_id,f.revoked_at,c.expires_at,c.consumed_at,r.completed_at,r.owner_user_id
 		FROM factory_devices f JOIN enrollment_challenges c ON c.factory_id=f.factory_id
 		JOIN device_releases r ON r.device_id=f.stable_device_id
 		WHERE f.factory_id=? AND c.id=? AND c.nonce_hash=? AND r.id=?`,
-		factoryID, challengeID, nonceHash[:], releaseID).Scan(&publicKey, &deviceID, &revoked, &expires, &consumed, &completed)
+		factoryID, challengeID, nonceHash[:], releaseID).Scan(&publicKey, &deviceID, &revoked, &expires, &consumed, &completed, &releaseOwner)
 	if err != nil {
 		return notFound(err)
 	}
@@ -119,8 +139,17 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 		if err != nil {
 			return err
 		}
-		if n != 1 {
+		if releaseOwner.Valid && n != 1 {
 			return ErrConflict
+		}
+		if !releaseOwner.Valid {
+			var owned bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM device_ownership WHERE device_id=?)`, deviceID).Scan(&owned); err != nil {
+				return err
+			}
+			if owned {
+				return ErrConflict
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at=?
 			WHERE device_id=? AND revoked_at IS NULL`, now, deviceID); err != nil {

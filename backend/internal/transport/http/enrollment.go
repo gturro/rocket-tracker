@@ -218,6 +218,15 @@ func (a *api) deviceReleaseAck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) customerRelease(w http.ResponseWriter, r *http.Request) {
+	user, _ := customerUser(r)
+	a.requestDeviceRelease(w, r, user.ID, false)
+}
+
+func (a *api) adminRelease(w http.ResponseWriter, r *http.Request) {
+	a.requestDeviceRelease(w, r, "", true)
+}
+
+func (a *api) requestDeviceRelease(w http.ResponseWriter, r *http.Request, userID string, admin bool) {
 	if !strings.EqualFold(os.Getenv("DEVICE_RELEASE_ENABLED"), "true") {
 		writeError(w, http.StatusServiceUnavailable, "device release is not enabled")
 		return
@@ -230,10 +239,17 @@ func (a *api) customerRelease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "a valid device_id is required")
 		return
 	}
-	user, _ := customerUser(r)
-	id, err := a.store.RequestDeviceRelease(r.Context(), user.ID, deviceID)
+	var id string
+	var err error
+	if admin {
+		id, err = a.store.RequestAdminDeviceRelease(r.Context(), deviceID)
+	} else {
+		id, err = a.store.RequestDeviceRelease(r.Context(), userID, deviceID)
+	}
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "device not found")
+	} else if errors.Is(err, repository.ErrConflict) {
+		writeError(w, http.StatusConflict, "device requires a factory identity and active credential")
 	} else if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "release unavailable")
 	} else {

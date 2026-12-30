@@ -107,6 +107,7 @@ func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.
 		r.Put("/devices/brightness", a.adminSetDeviceBrightness)
 		r.Post("/devices/reset-nvs", a.adminSetDeviceResetNVS)
 		r.Post("/devices/enrollment/cancel", a.adminCancelEnrollment)
+		r.With(a.requireEnrollmentEnabled).Post("/devices/release", a.adminRelease)
 		r.Put("/devices/{id}/config", a.setDeviceConfig)
 		r.Put("/devices/{id}/config/brightness", a.setDeviceBrightness)
 		r.Post("/devices/{id}/config/reset-nvs", a.setDeviceResetNVS)

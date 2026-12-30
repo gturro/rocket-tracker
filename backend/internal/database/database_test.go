@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 8,
+		"SELECT COUNT(*) FROM schema_migrations": 9,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -91,6 +91,50 @@ func TestReleaseMigrationRemovesOnlyUnacknowledgedOwnership(t *testing.T) {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_ownership WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
 			t.Errorf("%s ownership: got %d, want %d, error %v", device, count, want, err)
 		}
+	}
+}
+
+func TestUnownedReleaseMigrationPreservesExistingReleases(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE device_releases;
+		CREATE TABLE device_releases (
+			id TEXT PRIMARY KEY NOT NULL,
+			device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+			owner_user_id TEXT NOT NULL REFERENCES users(id),
+			created_at TEXT NOT NULL,
+			completed_at TEXT
+		);
+		CREATE UNIQUE INDEX idx_pending_device_release ON device_releases(device_id) WHERE completed_at IS NULL;
+		INSERT INTO users(id,email,password_hash,role,created_at,updated_at)
+			VALUES('owner','migration@example.com','hash','customer','now','now');
+		INSERT INTO devices(id,created_at,updated_at) VALUES('owned','now','now'),('unowned','now','now');
+		INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+			VALUES('existing','owned','owner','now');`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrations.ReadFile("migrations/009_unowned_device_release.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	var owner string
+	if err := db.QueryRowContext(ctx, `SELECT owner_user_id FROM device_releases WHERE id='existing'`).Scan(&owner); err != nil || owner != "owner" {
+		t.Fatalf("existing release: owner=%q err=%v", owner, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		VALUES('new','unowned',NULL,'now')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		VALUES('duplicate','unowned',NULL,'now')`); err == nil {
+		t.Fatal("duplicate pending release was accepted")
 	}
 }
 

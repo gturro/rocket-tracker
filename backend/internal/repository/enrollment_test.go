@@ -492,12 +492,15 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	if _, err := store.RequestDeviceRelease(ctx, first.ID, deviceID); err != ErrNotFound {
 		t.Fatalf("non-owner release: %v", err)
 	}
-	releaseID, err := store.RequestDeviceRelease(ctx, second.ID, deviceID)
+	releaseID, err := store.RequestAdminDeviceRelease(ctx, deviceID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if retry, err := store.RequestDeviceRelease(ctx, second.ID, deviceID); err != nil || retry != releaseID {
-		t.Fatalf("release retry: %q, %v", retry, err)
+		t.Fatalf("owner retry after admin release: %q, %v", retry, err)
+	}
+	if retry, err := store.RequestAdminDeviceRelease(ctx, deviceID); err != nil || retry != releaseID {
+		t.Fatalf("admin release retry: %q, %v", retry, err)
 	}
 	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
 		t.Fatalf("owned device allowed claim: %v", err)
@@ -588,6 +591,120 @@ func syncRevokedBrokerCredentials(t *testing.T, ctx context.Context, db *sql.DB,
 		if err := store.MarkBrokerSyncApplied(ctx, item.id, item.generation); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAdminReleaseUnownedDeviceBlocksEnrollmentUntilAcknowledged(t *testing.T) {
+	for _, stage := range []string{"pending", "credentials_pending"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+			db, err := database.Open(ctx, ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := New(db)
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const factoryID = "unowned-release"
+			deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, token, err := store.IssueDeviceToken(ctx, deviceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			user, err := store.CreateAdminOrCustomer(ctx, "unowned@example.com", "password-at-least-twelve", "customer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enrollment, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier,
+				signEnrollment(t, key, factoryID, challenge, nonce, verifier))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var delivery *CredentialDelivery
+			if stage == "credentials_pending" {
+				if _, err := store.ClaimEnrollment(ctx, enrollment.Code, user.ID, false); err != nil {
+					t.Fatal(err)
+				}
+				_, delivery, err = store.PollEnrollment(ctx, enrollment.EnrollmentID, verifier)
+				if err != nil || delivery == nil {
+					t.Fatalf("credential delivery: %v", err)
+				}
+			}
+			if _, err := store.RequestDeviceRelease(ctx, user.ID, deviceID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("customer release of unowned device: %v", err)
+			}
+			releaseID, err := store.RequestAdminDeviceRelease(ctx, deviceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if retry, err := store.RequestAdminDeviceRelease(ctx, deviceID); err != nil || retry != releaseID {
+				t.Fatalf("release retry: %s %v", retry, err)
+			}
+			if _, err := store.AuthenticateDeviceToken(ctx, token); err != nil {
+				t.Fatalf("pending release revoked credential: %v", err)
+			}
+			challenge, nonce, err = store.CreateEnrollmentChallenge(ctx, factoryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier,
+				signEnrollment(t, key, factoryID, challenge, nonce, verifier)); !errors.Is(err, ErrConflict) {
+				t.Fatalf("start during release: %v", err)
+			}
+			if stage == "pending" {
+				if _, err := store.ClaimEnrollment(ctx, enrollment.Code, user.ID, false); !errors.Is(err, ErrConflict) {
+					t.Fatalf("claim during release: %v", err)
+				}
+			} else if _, err := store.AcknowledgeEnrollment(ctx, enrollment.EnrollmentID, verifier, delivery.API.Token); !errors.Is(err, ErrConflict) {
+				t.Fatalf("acknowledgment during release: %v", err)
+			}
+			challenge, nonce, err = store.CreateEnrollmentChallenge(ctx, factoryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + releaseID + "\n" + challenge + "\n" + nonce))
+			r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			signature := make([]byte, 64)
+			r.FillBytes(signature[:32])
+			s.FillBytes(signature[32:])
+			if err := store.AcknowledgeDeviceRelease(ctx, factoryID, releaseID, challenge, nonce, signature); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("released credential: %v", err)
+			}
+			syncRevokedBrokerCredentials(t, ctx, db, store, deviceID)
+			challenge, nonce, err = store.CreateEnrollmentChallenge(ctx, factoryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newVerifierBytes := make([]byte, 32)
+			newVerifierBytes[0] = 1
+			newVerifier := base64.RawURLEncoding.EncodeToString(newVerifierBytes)
+			next, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", newVerifier,
+				signEnrollment(t, key, factoryID, challenge, nonce, newVerifier))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ClaimEnrollment(ctx, next.Code, user.ID, false); err != nil {
+				t.Fatalf("claim after release: %v", err)
+			}
+		})
 	}
 }
 
