@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,10 +21,12 @@ import (
 )
 
 type api struct {
-	store      *repository.Store
-	ota        *OTAStore
-	actions    *remoteconfig.Store
-	adminToken string
+	store             *repository.Store
+	ota               *OTAStore
+	actions           *remoteconfig.Store
+	adminToken        string
+	invitationMailer  invitationMailer
+	enrollmentEnabled bool
 }
 
 func NewRouter(db *sql.DB) http.Handler {
@@ -44,22 +47,88 @@ func NewRouterWithActions(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store
 	if len(adminToken) > 0 {
 		token = adminToken[0]
 	}
-	a := &api{store: repository.New(db), ota: ota, actions: actions, adminToken: token}
+	return newRouterWithDependencies(db, ota, actions, token, newResendInvitationMailer(), enrollmentRuntimeReady())
+}
+
+func enrollmentRuntimeReady() bool {
+	if os.Getenv("ENROLLMENT_ENABLED") != "true" || os.Getenv("BROKER_PROVISIONING_READY") != "true" {
+		return false
+	}
+	key := os.Getenv("ENROLLMENT_ESCROW_KEY")
+	decoded, err := base64.RawStdEncoding.DecodeString(key)
+	if err != nil || len(decoded) != 32 {
+		decoded, err = base64.RawURLEncoding.DecodeString(key)
+	}
+	return err == nil && len(decoded) == 32
+}
+
+func newRouterWithDependencies(db *sql.DB, ota *OTAStore, actions *remoteconfig.Store, token string, mailer invitationMailer, enrollmentEnabled bool) http.Handler {
+	a := &api{
+		store: repository.New(db), ota: ota, actions: actions, adminToken: token,
+		invitationMailer: mailer, enrollmentEnabled: enrollmentEnabled,
+	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.Recoverer)
+	r.Use(middleware.RequestID, middleware.Recoverer, middleware.Logger)
 
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
 	r.Route("/api/v1/admin", func(r chi.Router) {
+		r.Use(noStore)
 		r.Use(a.authenticateAdmin)
+		r.Get("/devices", a.adminListDevices)
+		r.Post("/devices", a.adminCreateDevice)
+		r.Post("/factory-devices", a.adminRegisterFactory)
+		r.Post("/invitations", a.adminCreateInvitation)
+		r.Get("/invitations", a.adminListInvitations)
+		r.Post("/invitations/resend", a.adminResendInvitation)
+		r.Delete("/invitations", a.adminRevokeInvitation)
+		r.Patch("/devices", a.adminUpdateDevice)
+		r.Delete("/devices", a.adminDeleteDevice)
+		r.Get("/credentials", a.adminListCredentials)
+		r.Post("/credentials", a.adminIssueCredential)
+		r.Delete("/credentials", a.adminRevokeCredential)
+		r.Post("/credentials/revoke-all", a.adminRevokeAllCredentials)
+		r.Put("/devices/brightness", a.adminSetDeviceBrightness)
+		r.Post("/devices/reset-nvs", a.adminSetDeviceResetNVS)
 		r.Put("/devices/{id}/config", a.setDeviceConfig)
 		r.Put("/devices/{id}/config/brightness", a.setDeviceBrightness)
 		r.Post("/devices/{id}/config/reset-nvs", a.setDeviceResetNVS)
 		r.Put("/devices/{id}/brightness", a.setDeviceBrightness)
 		r.Post("/devices/{id}/reset-nvs", a.setDeviceResetNVS)
+	})
+
+	r.Route("/api/v1/enrollment", func(r chi.Router) {
+		r.Use(noStore)
+		r.Use(a.requireEnrollmentEnabled)
+		r.Post("/challenge", a.enrollmentChallenge)
+		r.Post("/start", a.enrollmentStart)
+		r.Post("/poll", a.enrollmentPoll)
+		r.Post("/ack", a.enrollmentAck)
+	})
+
+	r.Route("/api/v1/invitations", func(r chi.Router) {
+		r.Use(noStore)
+		r.Post("/accept", a.publicAcceptInvitation)
+	})
+
+	r.Route("/api/v1/customer", func(r chi.Router) {
+		r.Use(noStore)
+		r.Post("/auth/sign-in", a.customerSignIn)
+		r.Post("/auth/login", a.customerSignIn)
+		r.Route("/", func(r chi.Router) {
+			r.With(a.requireCustomer).Get("/auth/session", a.customerSession)
+			r.With(a.requireCustomer).Get("/devices", a.customerDevices)
+			r.With(a.requireCustomer).Get("/features", a.customerFeatures)
+			r.With(a.requireCustomerMutation).Post("/auth/sign-out", a.customerSignOut)
+			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/claims/status", a.customerClaimStatus)
+			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/claims", a.customerClaim)
+			r.With(a.requireCustomerMutation).Patch("/devices", a.customerUpdateDevice)
+			r.With(a.requireCustomerMutation).Put("/devices/brightness", a.customerSetBrightness)
+			r.With(a.requireCustomerMutation, a.requireEnrollmentEnabled).Post("/devices/reset-nvs", a.customerResetNVS)
+		})
 	})
 
 	r.Route("/api/v1", func(r chi.Router) {
@@ -211,6 +280,10 @@ func (a *api) setDeviceBrightness(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
+	a.setDeviceBrightnessForID(w, r, deviceID)
+}
+
+func (a *api) setDeviceBrightnessForID(w http.ResponseWriter, r *http.Request, deviceID string) {
 	payload, ok := readActionBody(w, r)
 	if !ok {
 		return
@@ -246,6 +319,10 @@ func (a *api) setDeviceResetNVS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
+	a.setDeviceResetNVSForID(w, r, deviceID)
+}
+
+func (a *api) setDeviceResetNVSForID(w http.ResponseWriter, r *http.Request, deviceID string) {
 	if err := a.actions.SetResetNVS(r.Context(), deviceID); err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "device not found")
@@ -293,4 +370,11 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }

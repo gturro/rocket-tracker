@@ -65,14 +65,18 @@ func main() {
 	}
 	router := apphttp.NewRouterWithActions(db, ota, actions, os.Getenv("ADMIN_API_TOKEN"))
 
+	serverPort := os.Getenv("HTTP_ADDR")
+	if serverPort == "" {
+		serverPort = ":8088"
+	}
 	server := &http.Server{
-		Addr:              ":8080",
+		Addr:              serverPort,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		log.Println("HTTP server listening on :8080")
+		log.Printf("HTTP server listening on %s", serverPort)
 
 		if err := server.ListenAndServe(); err != nil &&
 			err != http.ErrServerClosed {

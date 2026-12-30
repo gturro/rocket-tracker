@@ -4,9 +4,10 @@ info:
   version: 0.1.0-draft
   summary: Draft target device interface for Rocket Tracker
   description: |
-    The compact-launch, heartbeat, OTA, and test launch time operations below
-    describe the current device interface. The other operations and schemas
-    are draft targets and are not accessible to devices.
+    The compact-launch, heartbeat, OTA, test launch time, and admin device
+    management operations below describe implemented server routes. The
+    remaining launch and configuration schemas include draft targets that
+    are not accessible to devices.
 
     The contract follows the conceptual model in docs/03-design/data-model.md.
     Provider selection, lifecycle-status vocabulary, launch-selection rules,
@@ -21,7 +22,18 @@ info:
     shared test launch time, and fetch its own OTA release. All other
     /api/v1 operations are denied. Administrative configuration endpoints use
     a separate `ADMIN_API_TOKEN`; they are not available when it is unset.
-    Rate limits remain TBD.
+    Dashboard login and browser-session rate limits are implemented by the
+    separate same-origin dashboard service. The API itself has no general
+    administrative rate limiter.
+
+    Customer accounts, invitations, ownership-scoped device routes, and
+    factory enrollment are implemented additively. Customer mutations require
+    the exact configured DASHBOARD_PUBLIC_ORIGIN and X-CSRF-Token. The
+    dashboard proxy forwards a distinct customer_session cookie and never
+    attaches ADMIN_API_TOKEN to customer routes. Enrollment remains disabled
+    unless ENROLLMENT_ENABLED, BROKER_PROVISIONING_READY, and a persistent
+    32-byte ENROLLMENT_ESCROW_KEY are all configured; broker provisioning and
+    firmware integration must be verified before enabling it.
 servers:
   - url: /
     description: Relative to the deployment's configured API origin
@@ -297,6 +309,279 @@ paths:
           description: Missing or invalid admin bearer token.
         "404":
           description: Device not found.
+  /api/v1/admin/devices:
+    get:
+      tags: [Devices]
+      operationId: listAdminDevices
+      summary: List registered devices
+      security:
+        - adminBearer: []
+      responses:
+        "200":
+          description: Device resources; an empty result is an empty array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AdminDevice"
+        "401":
+          description: Missing or invalid admin bearer token.
+        "500":
+          description: Device list unavailable.
+    post:
+      tags: [Devices]
+      operationId: createAdminDevice
+      summary: Register a device without issuing a credential
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, display_name]
+              properties:
+                id:
+                  type: string
+                  minLength: 1
+                  maxLength: 96
+                  description: 1–96 UTF-8 bytes; no surrounding whitespace or control characters.
+                display_name:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 120
+                    - type: "null"
+                  description: Trimmed display name, at most 120 UTF-8 bytes, without controls.
+      responses:
+        "201":
+          description: Device registered; no credential was issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminDevice"
+        "400":
+          description: Invalid ID or display name.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "409":
+          description: Device ID already exists.
+        "500":
+          description: Device could not be created.
+    patch:
+      tags: [Devices]
+      operationId: updateAdminDevice
+      summary: Update or clear a device display name
+      description: Query-based device IDs preserve all valid special characters.
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [display_name]
+              properties:
+                display_name:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 120
+                    - type: "null"
+      responses:
+        "200":
+          description: Updated device; its ID, heartbeat and credentials are preserved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminDevice"
+        "400":
+          description: Invalid device ID or display name.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Device could not be updated.
+    delete:
+      tags: [Devices]
+      operationId: deleteAdminDevice
+      summary: Delete a device and dependent records
+      description: Removes credentials, heartbeat data, and its pending action.
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "204":
+          description: Device and dependent records were deleted.
+        "400":
+          description: Invalid device ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Device could not be deleted.
+  /api/v1/admin/credentials:
+    get:
+      tags: [Devices]
+      operationId: listAdminCredentials
+      summary: List credential metadata without token hashes
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "200":
+          description: Credential metadata; an empty result is an empty array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AdminCredential"
+        "400":
+          description: Invalid device ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Credentials unavailable.
+    post:
+      tags: [Devices]
+      operationId: issueAdminCredential
+      summary: Issue an additional device credential
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "201":
+          description: One-time token response. Never cache or log this body.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssuedAdminCredential"
+        "400":
+          description: Invalid device ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Credential could not be issued.
+    delete:
+      tags: [Devices]
+      operationId: revokeAdminCredential
+      summary: Revoke one active device credential
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+        - name: credential_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "204":
+          description: Active credential revoked.
+        "400":
+          description: Invalid device or credential ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device or active credential not found.
+        "500":
+          description: Credential could not be revoked.
+  /api/v1/admin/credentials/revoke-all:
+    post:
+      tags: [Devices]
+      operationId: revokeAllAdminCredentials
+      summary: Revoke every active credential for a device
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "204":
+          description: Active credentials revoked.
+        "400":
+          description: Invalid device ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Credentials could not be revoked.
+  /api/v1/admin/devices/brightness:
+    put:
+      tags: [Devices]
+      operationId: queueBrightnessByDeviceID
+      summary: Queue brightness using a query-based device ID
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [brightness]
+              properties:
+                brightness:
+                  type: integer
+                  minimum: 0
+                  maximum: 255
+      responses:
+        "204":
+          description: Brightness action queued, not confirmed applied.
+        "400":
+          description: Invalid device ID or brightness.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Action could not be queued.
+  /api/v1/admin/devices/reset-nvs:
+    post:
+      tags: [Devices]
+      operationId: queueNVSResetByDeviceID
+      summary: Queue NVS reset using a query-based device ID
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "204":
+          description: NVS reset queued, not confirmed applied.
+        "400":
+          description: Invalid device ID.
+        "401":
+          description: Missing or invalid admin bearer token.
+        "404":
+          description: Device not found.
+        "500":
+          description: Action could not be queued.
   /api/v1/devices/heartbeat:
     post:
       tags:
@@ -518,8 +803,215 @@ paths:
                   code: schedule_unavailable
                   message: "The launch schedule is temporarily unavailable."
                   request_id: "req-opaque-103"
+  /api/v1/enrollment/challenge:
+    post:
+      tags: [Devices]
+      summary: Request a short-lived factory-device enrollment challenge
+      security: []
+      responses:
+        "201": {description: Challenge ID and nonce issued.}
+        "404": {description: Factory identity is unknown or revoked.}
+        "503": {description: Enrollment is disabled or unavailable.}
+  /api/v1/enrollment/start:
+    post:
+      tags: [Devices]
+      summary: Start enrollment with an Ed25519 challenge proof
+      security: []
+      responses:
+        "201": {description: Enrollment started; code is returned once.}
+        "401": {description: Invalid or substituted factory proof.}
+        "409": {description: Challenge replayed or enrollment conflict.}
+        "503": {description: Enrollment is disabled or unavailable.}
+  /api/v1/enrollment/poll:
+    post:
+      tags: [Devices]
+      summary: Poll for claim and credential delivery
+      security: []
+      responses:
+        "200": {description: Poll state; credential payload appears only after claim.}
+        "404": {description: Unknown enrollment or verifier.}
+        "410": {description: Enrollment expired or invalid.}
+        "503": {description: Enrollment is disabled or unavailable.}
+  /api/v1/enrollment/ack:
+    post:
+      tags: [Devices]
+      summary: Atomically acknowledge durable credential persistence
+      security: []
+      responses:
+        "200": {description: Credentials activated and delivery escrow deleted.}
+        "401": {description: Invalid acknowledgment credentials.}
+        "409": {description: Enrollment is not pending acknowledgment.}
+        "503": {description: Enrollment is disabled or unavailable.}
+  /api/v1/customer/auth/sign-in:
+    post:
+      tags: [Devices]
+      summary: Sign in as a customer
+      security: []
+      description: Customer-role accounts only. Requires the exact configured Origin.
+      responses:
+        "200": {description: HttpOnly customer_session cookie and CSRF token issued.}
+        "401": {description: Invalid or disabled account.}
+        "403": {description: Origin is not allowed.}
+  /api/v1/customer/auth/session:
+    get:
+      tags: [Devices]
+      summary: Refresh customer identity and CSRF token
+      security:
+        - customerCookie: []
+      responses:
+        "200": {description: Customer identity and rotated CSRF token.}
+        "401": {description: Missing or expired customer session.}
+  /api/v1/customer/auth/sign-out:
+    post:
+      tags: [Devices]
+      summary: Revoke the current customer session
+      security:
+        - customerCookie: []
+      description: Requires the exact configured Origin and matching X-CSRF-Token.
+      responses:
+        "204": {description: Session revoked.}
+        "403": {description: Origin or CSRF token is invalid.}
+  /api/v1/customer/features:
+    get:
+      tags: [Devices]
+      summary: Get customer enrollment capabilities
+      security:
+        - customerCookie: []
+      responses:
+        "200": {description: Enrollment readiness state.}
+        "401": {description: Missing or expired customer session.}
+  /api/v1/customer/devices:
+    get:
+      tags: [Devices]
+      summary: List devices owned by the authenticated customer
+      security:
+        - customerCookie: []
+      responses:
+        "200": {description: Stable device IDs owned by the account.}
+        "401": {description: Missing or expired customer session.}
+    patch:
+      tags: [Devices]
+      summary: Update a customer-owned device name
+      security:
+        - customerCookie: []
+      description: Requires exact Origin and X-CSRF-Token; device_id is a query parameter.
+      responses:
+        "200": {description: Updated device.}
+        "404": {description: Device is not owned by this customer.}
+  /api/v1/customer/devices/brightness:
+    put:
+      tags: [Devices]
+      summary: Queue a brightness action for an owned device
+      security:
+        - customerCookie: []
+      description: Requires exact Origin and X-CSRF-Token. A successful response means queued, not applied.
+      responses:
+        "204": {description: Action queued.}
+        "404": {description: Device is not owned by this customer.}
+  /api/v1/customer/devices/reset-nvs:
+    post:
+      tags: [Devices]
+      summary: Queue a factory reset for an owned device
+      security:
+        - customerCookie: []
+      description: Requires exact Origin and X-CSRF-Token. Reset removes runtime credentials and Wi-Fi.
+      responses:
+        "204": {description: Reset queued, not confirmed applied.}
+        "404": {description: Device is not owned by this customer.}
+        "503": {description: Enrollment readiness is disabled.}
+  /api/v1/customer/claims/status:
+    post:
+      tags: [Devices]
+      summary: Check an enrollment code and transfer requirement
+      security:
+        - customerCookie: []
+      responses:
+        "200": {description: Claim status without former-owner identity.}
+        "404": {description: Invalid code.}
+        "410": {description: Code expired or unavailable.}
+        "503": {description: Enrollment is disabled.}
+  /api/v1/customer/claims:
+    post:
+      tags: [Devices]
+      summary: Claim or confirm transfer of an enrollment code
+      security:
+        - customerCookie: []
+      description: Requires exact Origin and X-CSRF-Token. Confirmed transfer revokes previous access and credentials.
+      responses:
+        "200": {description: Enrollment claimed; provisioning remains pending device acknowledgment.}
+        "409": {description: Explicit transfer confirmation is required or claim was lost concurrently.}
+        "503": {description: Enrollment is disabled.}
+  /api/v1/invitations/accept:
+    post:
+      tags: [Devices]
+      summary: Accept an emailed customer invitation
+      security: []
+      description: Requires the exact configured Origin and matching invited email.
+      responses:
+        "201": {description: Customer account created.}
+        "404": {description: Invitation or email does not match.}
+        "409": {description: Invitation expired, revoked, or already used.}
+        "403": {description: Origin is not allowed.}
+  /api/v1/admin/factory-devices:
+    post:
+      tags: [Devices]
+      summary: Register a manufactured factory ID and Ed25519 public key
+      security:
+        - adminBearer: []
+      responses:
+        "201": {description: Stable server device ID registered.}
+        "409": {description: Factory identity already exists.}
+  /api/v1/admin/invitations:
+    get:
+      tags: [Devices]
+      summary: List invitation delivery and acceptance states
+      security:
+        - adminBearer: []
+      responses:
+        "200": {description: Invitation metadata; secrets are not returned.}
+    post:
+      tags: [Devices]
+      summary: Send a one-time customer invitation by email
+      security:
+        - adminBearer: []
+      responses:
+        "201": {description: Invitation email sent; no secret is returned.}
+        "502": {description: Email delivery or delivery-status recording failed.}
+        "503": {description: Resend invitation delivery is not configured.}
+    delete:
+      tags: [Devices]
+      summary: Revoke an unused invitation
+      security:
+        - adminBearer: []
+      responses:
+        "204": {description: Invitation revoked.}
+        "404": {description: Active invitation not found.}
+  /api/v1/admin/invitations/resend:
+    post:
+      tags: [Devices]
+      summary: Replace an invitation secret and send a fresh email
+      security:
+        - adminBearer: []
+      responses:
+        "200": {description: Replacement invitation sent; no secret is returned.}
+        "502": {description: Email delivery or delivery-status recording failed.}
 components:
+  parameters:
+    AdminDeviceID:
+      name: device_id
+      in: query
+      required: true
+      description: Exact registered device ID, including URL-special characters.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 96
   securitySchemes:
+    customerCookie:
+      type: apiKey
+      in: cookie
+      name: customer_session
+      description: Separate customer session cookie; customer mutations also require X-CSRF-Token and exact Origin.
     adminBearer:
       type: http
       scheme: bearer
@@ -529,6 +1021,62 @@ components:
       scheme: bearer
       description: Per-device token provisioned by the operator CLI.
   schemas:
+    AdminDevice:
+      type: object
+      additionalProperties: false
+      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 96
+        display_name:
+          oneOf:
+            - type: string
+            - type: "null"
+        last_heartbeat_received_at:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+        created_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+    AdminCredential:
+      type: object
+      additionalProperties: false
+      required: [id, created_at, revoked_at]
+      properties:
+        id:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: "#/components/schemas/UtcTimestamp"
+        revoked_at:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+    IssuedAdminCredential:
+      type: object
+      additionalProperties: false
+      required: [id, token]
+      properties:
+        id:
+          type: integer
+          minimum: 1
+        token:
+          type: string
+          minLength: 1
+          description: One-time secret; never retrievable from credential metadata.
+    AdminError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          minLength: 1
+          description: Safe operator-readable explanation; must not contain secrets.
     RocketConfiguration:
       type: object
       additionalProperties: false
