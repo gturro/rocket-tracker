@@ -385,13 +385,19 @@ func (a *api) customerSetBrightness(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *api) customerResetNVS(w http.ResponseWriter, r *http.Request) {
-	if !requireEmptyBody(w, r) {
-		return
-	}
+func (a *api) customerSetConfig(w http.ResponseWriter, r *http.Request) {
 	deviceID, ok := adminDeviceID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "a valid device_id is required")
+		return
+	}
+	payload, ok := readActionBody(w, r)
+	if !ok {
+		return
+	}
+	normalized, err := remoteconfig.ParsePayload(payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	user, _ := customerUser(r)
@@ -399,14 +405,57 @@ func (a *api) customerResetNVS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "device actions unavailable")
 		return
 	}
-	if err := a.actions.PublishOwned(r.Context(), user.ID, deviceID, json.RawMessage(`{"resetNvs":true}`)); errors.Is(err, repository.ErrNotFound) {
+	if err := a.actions.PublishOwned(r.Context(), user.ID, deviceID, normalized); errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "device not found")
 		return
 	} else if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "reset could not be queued")
+		writeError(w, http.StatusServiceUnavailable, "configuration could not be queued")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) customerTimezones(w http.ResponseWriter, _ *http.Request) {
+	names := remoteconfig.TimezoneNames()
+	writeJSON(w, http.StatusOK, map[string]any{"timezones": names})
+}
+
+func (a *api) customerGetConfig(w http.ResponseWriter, r *http.Request) {
+	deviceID, ok := adminDeviceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "a valid device_id is required")
+		return
+	}
+	user, _ := customerUser(r)
+	devices, err := a.store.ListOwnedDevices(r.Context(), user.ID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "devices unavailable")
+		return
+	}
+	owned := false
+	for _, device := range devices {
+		if device.ID == deviceID {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	payload, ok, err := a.actions.DesiredConfig(r.Context(), deviceID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "configuration unavailable")
+		return
+	}
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(payload)
 }
 
 type factoryRequest struct {

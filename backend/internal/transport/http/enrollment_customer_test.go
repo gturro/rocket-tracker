@@ -180,8 +180,8 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	}
 	reset := request(http.MethodPost, "/api/v1/customer/devices/reset-nvs?"+query, "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")
-	if reset.Code != http.StatusServiceUnavailable {
-		t.Fatalf("factory reset was allowed without re-enrollment support: status=%d body=%s", reset.Code, reset.Body)
+	if reset.Code != http.StatusMethodNotAllowed && reset.Code != http.StatusNotFound {
+		t.Fatalf("factory reset route remains available: status=%d body=%s", reset.Code, reset.Body)
 	}
 	loggedOut := request(http.MethodPost, "/api/v1/customer/auth/sign-out", "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")

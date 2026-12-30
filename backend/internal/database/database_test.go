@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 5,
+		"SELECT COUNT(*) FROM schema_migrations": 7,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,

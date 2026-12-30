@@ -3,6 +3,7 @@ package remoteconfig
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 
@@ -18,7 +19,13 @@ func TestParsePayload(t *testing.T) {
 	}{
 		{"brightness minimum", `{"brightness":0}`, false},
 		{"brightness maximum", `{"brightness":255}`, false},
-		{"reset", `{"resetNvs":true}`, false},
+		{"timezone", `{"timezone":{"name":"Europe/Madrid","posix":"CET-1CEST,M3.5.0/2,M10.5.0/3"}}`, false},
+		{"time format", `{"timeFormat":"24h"}`, false},
+		{"date format", `{"dateFormat":"YYYY-MM-DD"}`, false},
+		{"night mode", `{"nightMode":{"enabled":true,"start":"22:00","end":"07:00","brightness":32}}`, false},
+		{"wifi open", `{"wifi":{"ssid":"network-name","password":""}}`, false},
+		{"wifi password", `{"wifi":{"ssid":"network-name","password":"example-password"}}`, false},
+		{"reset", `{"resetNvs":true}`, true},
 		{"negative", `{"brightness":-1}`, true},
 		{"too high", `{"brightness":256}`, true},
 		{"fraction", `{"brightness":12.5}`, true},
@@ -84,6 +91,36 @@ func TestPublishConsumeAndReload(t *testing.T) {
 	}
 }
 
+func TestDesiredConfigIsStoredWithoutWiFiPassword(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	if err := store.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	actions := NewStore(db)
+	if err := actions.Publish(ctx, "device-a", json.RawMessage(`{"timezone":{"name":"Europe/Madrid","posix":"CET-1CEST,M3.5.0/2,M10.5.0/3"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := actions.Publish(ctx, "device-a", json.RawMessage(`{"wifi":{"ssid":"office","password":"super-secret"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	payload, ok, err := actions.DesiredConfig(ctx, "device-a")
+	if err != nil || !ok {
+		t.Fatalf("DesiredConfig = %s, %v, %v", payload, ok, err)
+	}
+	if string(payload) != `{"timezone":{"name":"Europe/Madrid","posix":"CET-1CEST,M3.5.0/2,M10.5.0/3"},"wifi":{"ssid":"office"}}` {
+		t.Fatalf("desired payload = %s", payload)
+	}
+	if strings.Contains(string(payload), "super-secret") {
+		t.Fatal("desired config exposed Wi-Fi password")
+	}
+}
+
 func TestPublishValidationAndUnknownDevice(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")
@@ -99,7 +136,7 @@ func TestPublishValidationAndUnknownDevice(t *testing.T) {
 	if err := actions.Publish(ctx, "device-a", json.RawMessage(`{"brightness":-1}`)); err == nil {
 		t.Fatal("invalid payload was accepted")
 	}
-	if err := actions.SetResetNVS(ctx, "missing"); err == nil {
+	if err := actions.SetBrightness(ctx, "missing", 128); err == nil {
 		t.Fatal("unknown device was accepted")
 	}
 }
@@ -116,7 +153,7 @@ func TestConcurrentConsume(t *testing.T) {
 		t.Fatal(err)
 	}
 	actions := NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
 		t.Fatal(err)
 	}
 
@@ -155,7 +192,7 @@ func TestConsumeDoesNotDeliverActionAfterOutOfBandDeleteAndRecreate(t *testing.T
 		t.Fatal(err)
 	}
 	actions := NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if err := actions.SetBrightness(ctx, "device-a", 128); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, "device-a"); err != nil {

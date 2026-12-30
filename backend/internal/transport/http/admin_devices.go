@@ -295,15 +295,3 @@ func (a *api) adminSetDeviceBrightness(w http.ResponseWriter, r *http.Request) {
 	}
 	a.setDeviceBrightnessForID(w, r, deviceID)
 }
-
-func (a *api) adminSetDeviceResetNVS(w http.ResponseWriter, r *http.Request) {
-	if !requireEmptyBody(w, r) {
-		return
-	}
-	deviceID, ok := adminDeviceID(r)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "a valid device_id is required")
-		return
-	}
-	a.setDeviceResetNVSForID(w, r, deviceID)
-}

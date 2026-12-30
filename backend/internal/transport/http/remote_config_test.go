@@ -72,7 +72,7 @@ func TestRemoteConfigHeartbeatAndOneTimeConsumption(t *testing.T) {
 	}
 }
 
-func TestResetAndAuthorization(t *testing.T) {
+func TestResetActionIsDiscardedAndDeviceAuthorization(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")
 	if err != nil {
@@ -95,8 +95,9 @@ func TestResetAndAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := NewRouter(db)
-	actions := remoteconfig.NewStore(db)
-	if err := actions.SetResetNVS(ctx, "device-a"); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at,expires_at)
+		VALUES(?, ?, ?, ?, ?)`, "device-a", `{"resetNvs":true}`,
+		"2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	h = NewRouter(db)
@@ -104,8 +105,8 @@ func TestResetAndAuthorization(t *testing.T) {
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", tokenB); w.Code != http.StatusNoContent {
 		t.Fatalf("device-b config: %d %s", w.Code, w.Body)
 	}
-	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", tokenA); w.Code != http.StatusOK ||
-		w.Body.String() != `{"resetNvs":true}` {
+	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", tokenA); w.Code != http.StatusNoContent ||
+		w.Body.Len() != 0 {
 		t.Fatalf("device-a reset config: status=%d body=%q", w.Code, w.Body.String())
 	}
 }
@@ -158,12 +159,8 @@ func TestAdminConfigEndpoints(t *testing.T) {
 		w.Body.String() != `{"brightness":192}` {
 		t.Fatalf("consume brightness: status=%d body=%q", w.Code, w.Body.String())
 	}
-	if w := request(http.MethodPost, "/api/v1/admin/devices/device-a/reset-nvs", "admin-secret", ""); w.Code != http.StatusNoContent {
-		t.Fatalf("reset endpoint: %d %s", w.Code, w.Body)
-	}
-	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", deviceToken); w.Code != http.StatusOK ||
-		w.Body.String() != `{"resetNvs":true}` {
-		t.Fatalf("consume reset: status=%d body=%q", w.Code, w.Body.String())
+	if w := request(http.MethodPost, "/api/v1/admin/devices/device-a/reset-nvs", "admin-secret", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("reset endpoint remains available: %d %s", w.Code, w.Body)
 	}
 	if w := request(http.MethodPut, "/api/v1/admin/devices/missing/config", "admin-secret", `{"brightness":128}`); w.Code != http.StatusNotFound {
 		t.Fatalf("missing device: %d %s", w.Code, w.Body)
