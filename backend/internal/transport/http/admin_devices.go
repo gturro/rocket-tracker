@@ -98,6 +98,25 @@ func (a *api) adminListDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, devices)
 }
 
+func (a *api) adminCancelEnrollment(w http.ResponseWriter, r *http.Request) {
+	if !requireEmptyBody(w, r) {
+		return
+	}
+	deviceID, ok := adminDeviceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "a valid device_id is required")
+		return
+	}
+	err := a.store.CancelPendingEnrollment(r.Context(), deviceID)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "pending enrollment not found")
+	} else if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "enrollment cancellation unavailable")
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (a *api) adminCreateDevice(w http.ResponseWriter, r *http.Request) {
 	var request deviceRequest
 	if err := decodeAdminJSON(w, r, &request); err != nil {
@@ -174,6 +193,12 @@ func (a *api) adminDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	if a.actions == nil {
 		writeError(w, http.StatusServiceUnavailable, "device actions unavailable")
 		return
+	}
+	if a.broker != nil {
+		if err := a.broker.RevokeDevice(r.Context(), deviceID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker revocation is pending")
+			return
+		}
 	}
 	err := a.actions.DeleteDevice(r.Context(), deviceID)
 	if errors.Is(err, repository.ErrNotFound) {
@@ -265,6 +290,12 @@ func (a *api) adminRevokeCredential(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "credential could not be revoked")
 		return
 	}
+	if a.broker != nil {
+		if err := a.broker.WaitForDeviceRevocation(r.Context(), deviceID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker revocation is pending")
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -283,6 +314,12 @@ func (a *api) adminRevokeAllCredentials(w http.ResponseWriter, r *http.Request) 
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "credentials could not be revoked")
 		return
+	}
+	if a.broker != nil {
+		if err := a.broker.WaitForDeviceRevocation(r.Context(), deviceID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "broker revocation is pending")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

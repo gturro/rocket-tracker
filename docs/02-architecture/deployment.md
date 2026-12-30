@@ -2,8 +2,8 @@
 
 ## Current deployment
 
-Compose builds the Go services and Nginx locally, runs Mosquitto 2, and
-connects all five containers to one bridge network (`backend`).
+Compose builds the Go services and Nginx locally, runs Mosquitto 2.0.22, and
+connects all five containers to the `rocket_tracker_network` bridge.
 
 | Service | Current role | Host-facing ports |
 | --- | --- | --- |
@@ -21,21 +21,72 @@ containers on this network can reach plaintext internal services; treat the
 host and bridge as trusted, and restrict Docker access.
 
 The Compose file bind-mounts `./data` into the API, ingestion, and publisher
-containers and Mosquitto's `config`, `data`, and `log` directories from
-`./mosquitto`. Mosquitto has
-persistence enabled and writes its database under `/mosquitto/data`; its
-configured log destination is stdout, so container logs are the active log
-stream despite the mounted log directory. The API, ingestion, and publisher use the same
-`DATABASE_PATH` (default `/app/data/rocket-tracker.db`) to share SQLite data.
+containers and Mosquitto's `config` and `data` directories from `./mosquitto`.
+Mosquitto has persistence enabled and writes broker persistence and Dynamic
+Security state under `/mosquitto/data`. The API, ingestion, and publisher use
+the same `DATABASE_PATH` (default `/app/data/rocket-tracker.db`) to share
+SQLite data. Compose has one `mqtt` service, and the API owns broker
+provisioning.
 
-The server connects to MQTT in the background and retries failed or lost
-connections with capped exponential backoff; broker unavailability does not
-prevent the HTTP server from starting. The publisher connects to MQTT using
-environment-provided broker and authentication settings. Compose loads these
-from the local `.env` file; keep that file private and out of documentation and
-source control. The broker configuration disables anonymous access and
-references a password file. Do not copy credentials into this document,
-Compose values, logs, or examples.
+The API connects to MQTT for Dynamic Security management and retries durable
+credential operations until the broker confirms them. The publisher and
+ingestion service use distinct service credentials. Their secrets and the
+broker-management secret are supplied from the private local `.env` file;
+never put real values in Compose files, logs, examples, or source control.
+
+## Dynamic Security bootstrap and migration
+
+The broker is pinned to `eclipse-mosquitto:2.0.22`. Run the bootstrap command
+only for a new, empty broker data directory; never overwrite an existing
+Dynamic Security file. Its plugin configuration
+expects `mosquitto/data/dynamic-security.json`, which is generated locally and
+must not be committed. Create the directory and initialize the first
+management client before starting Compose:
+
+```sh
+mkdir -p mosquitto/data
+docker compose run --rm -it --no-deps --entrypoint mosquitto_ctrl mqtt \
+  dynsec init /mosquitto/data/dynamic-security.json dynsec-admin
+```
+
+Enter a strong password at the prompt; set the exact same username and
+password in the private `.env` as `BROKER_DYNSEC_USERNAME` and
+`BROKER_DYNSEC_PASSWORD`. Configure distinct strong
+`PUBLISHER_MQTT_PASSWORD` and `INGESTION_MQTT_PASSWORD` values. The corresponding
+usernames default to `publisher` and `ingestion`. Set
+`BROKER_PROVISIONING_READY=true` only after the JSON bootstrap exists and those
+secrets are configured. On startup, the API restricts the bootstrap `admin`
+role to Dynamic Security control topics, denies unspecified publish/receive/
+subscribe access, and creates least-privilege publisher, ingestion, and device
+roles. The API-management identity can control the broker; compromise of the
+API or its management secret must be treated as broker compromise. The control
+topic is reachable through the public `/mqtt` WebSocket proxy, but only an
+authenticated management identity has permission to use it.
+
+Keep `ENROLLMENT_ENABLED` false until broker provisioning has been verified.
+Enrollment also requires a stable, private `ENROLLMENT_ESCROW_KEY`. A device
+poll does not disclose credentials until the broker confirms a disabled client
+was provisioned; retries of the poll remain gated the same way. Credential
+revocations are persisted with the desired state and retried. Until a revocation
+is confirmed, enrollment restart and ownership transfer for that device are
+blocked.
+
+Back up the SQLite database, `mosquitto/data/dynamic-security.json`, broker
+persistence, and `ENROLLMENT_ESCROW_KEY` together. Restrict backups as
+credentials: the Dynamic Security file contains account roles and password
+verifiers, while the escrow key is needed to recover pending enrollment secrets.
+If Dynamic Security state is lost after active enrollment escrow has been
+cleared, active MQTT passwords cannot be recovered from the database; affected
+devices must be re-enrolled or rotated.
+
+Dynamic Security does not read the old static `passwd` or `acl` files. Existing
+database broker credentials are not automatically imported: their stored
+password hashes cannot recreate MQTT passwords, and old rows are not queued by
+the migration. Plan a coordinated device credential rotation/re-enrollment and
+verify each device and service before removing the old configuration. Keep any
+`passwd.plain.bak` protected and offline until all corresponding identities
+have migrated; it contains plaintext secrets. Do not enable readiness flags
+during a partial cutover.
 
 ## Funnel and device provisioning
 
@@ -65,11 +116,14 @@ docker compose exec -T api ./device-credentials revoke-all device-1
 pass the token in command arguments, record it in logs,
 or store it in source control. The database stores a SHA-256 verifier, not the
 token. The CLI requires an existing database; the configured `DATABASE_PATH`
-must be the same as the running API's. MQTT usernames, passwords and Mosquitto
-ACLs are provisioned independently.
+must be the same as the running API's. This legacy device-token CLI does not
+create MQTT identities; enrolled-device MQTT credentials and ACLs are
+provisioned by the API's Dynamic Security worker.
 
-For staged rotation, issue a second token, install it on the device, verify
-access, then revoke the old credential by ID. If compromised, use `revoke-all`
+For staged HTTP token rotation, issue a second token, install it on the device,
+verify access, then revoke the old credential by ID. Revoking any API
+credential also queues revocation of all MQTT credentials for that device, so
+it must re-enroll before using MQTT again. If compromised, use `revoke-all`
 and issue a replacement securely. Device bearer tokens permit compact launch
 reads, only their own heartbeat, OTA releases, and the shared test
 launch-time override; all other API routes are denied. Invalid

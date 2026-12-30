@@ -69,7 +69,7 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler := newRouterWithDependencies(db, nil, actions, "admin-secret", nil, false)
+	handler := newRouterWithDependencies(db, nil, actions, "admin-secret", nil, false, nil)
 	signIn := httptest.NewRequest(http.MethodPost, "/api/v1/customer/auth/sign-in",
 		strings.NewReader(`{"email":"admin@example.com","password":"admin-password-long"}`))
 	signIn.Header.Set("Origin", "https://dashboard.test")
@@ -201,7 +201,7 @@ func TestInvitationEmailDeliveryNeverReturnsSecretAndTracksFailures(t *testing.T
 	}
 	defer db.Close()
 	mailer := &testInvitationMailer{}
-	handler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", mailer, false)
+	handler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", mailer, false, nil)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -244,7 +244,7 @@ func TestInvitationEmailDeliveryNeverReturnsSecretAndTracksFailures(t *testing.T
 	}
 
 	failedMailer := &testInvitationMailer{err: errors.New("Resend secret must not be exposed")}
-	failedHandler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", failedMailer, false)
+	failedHandler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", failedMailer, false, nil)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", strings.NewReader(`{"email":"failed@example.com"}`))
 	req.Header.Set("Authorization", "Bearer admin-secret")
 	failed := httptest.NewRecorder()

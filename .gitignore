@@ -57,6 +57,7 @@ ota-releases/
 # =====================================================
 acl
 passwd
+/mosquitto/data/
 
 
 # Local Docker overrides

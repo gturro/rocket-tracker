@@ -116,12 +116,14 @@ current firmware intervals must not be presented as approved targets.
 
 - The Nginx listener is plain HTTP and has no TLS configuration in the
   inspected server block.
-- Mosquitto is configured with `allow_anonymous false` and a password-file
-  location. The password file and firmware secrets were not inspected or
-  reproduced.
-- No topic ACL policy is visible in the inspected Mosquitto configuration.
-  Authentication therefore must not be mistaken for demonstrated
-  least-privilege topic authorization.
+- Mosquitto 2.0.22 is configured with `allow_anonymous false` and the Dynamic
+  Security plugin. The plugin state is generated locally; the API-management
+  client configures default-deny access and least-privilege roles. The
+  management identity is also able to connect through `/mqtt`, so its secret
+  must remain restricted to the API.
+- Enrolled devices can read all `launch/status/#` topics and cannot publish by
+  default. Publisher and ingestion identities have separate roles. This is a
+  shared read scope, not per-device topic isolation.
 - The inspected firmware supplies MQTT username/password values through local
   configuration. This documents the mechanism only; it does not validate
   credential strength, provisioning, or authorization scope.
@@ -137,9 +139,10 @@ an untrusted network, that upstream hop also needs an approved protected
 transport; TLS termination at Nginx alone does not encrypt it.
 
 Authorize MQTT clients at the broker with distinct identities and
-least-privilege topic access appropriate to their roles. Define credential
-provisioning, storage, rotation, and revocation without placing secrets in
-source control, URLs, or routine logs. Network access to both proxy and broker
+least-privilege topic access appropriate to their roles. Dynamic Security
+updates are retried until confirmed; keep its JSON state and backups protected.
+Define credential rotation and revocation without placing secrets in source
+control, URLs, or routine logs. Network access to both proxy and broker
 listeners should be restricted to intended clients and services. A future
 standalone WebSocket API would need its own explicit authentication and
 authorization design; MQTT broker credentials do not automatically define

@@ -14,6 +14,13 @@ services:
       OTA_PUBLIC_ORIGIN: ${OTA_PUBLIC_ORIGIN:-}
       OTA_RELEASE_MODE: ${OTA_RELEASE_MODE:-global}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      MQTT_BROKER: ${MQTT_BROKER:-tcp://mqtt:1883}
+      BROKER_DYNSEC_USERNAME: ${BROKER_DYNSEC_USERNAME:-dynsec-admin}
+      BROKER_DYNSEC_PASSWORD: ${BROKER_DYNSEC_PASSWORD:-}
+      PUBLISHER_MQTT_USERNAME: ${PUBLISHER_MQTT_USERNAME:-publisher}
+      PUBLISHER_MQTT_PASSWORD: ${PUBLISHER_MQTT_PASSWORD:-}
+      INGESTION_MQTT_USERNAME: ${INGESTION_MQTT_USERNAME:-ingestion}
+      INGESTION_MQTT_PASSWORD: ${INGESTION_MQTT_PASSWORD:-}
     depends_on:
       - mqtt
     volumes:
@@ -29,11 +36,13 @@ services:
       dockerfile: backend/deployments/Dockerfile
       target: publisher
     image: rocket-tracker-publisher
-    env_file:
-        - .env
     environment:
       DOCKER_ENV: "true"
       DATABASE_PATH: ${DATABASE_PATH:-/app/data/rocket-tracker.db}
+      MQTT_BROKER: ${MQTT_BROKER:-tcp://mqtt:1883}
+      PUBLISHER_MQTT_CLIENT_ID: ${PUBLISHER_MQTT_CLIENT_ID:-rocket-tracker-publisher}
+      PUBLISHER_MQTT_USERNAME: ${PUBLISHER_MQTT_USERNAME:-publisher}
+      PUBLISHER_MQTT_PASSWORD: ${PUBLISHER_MQTT_PASSWORD:-}
     depends_on:
       - mqtt
     volumes:
@@ -48,11 +57,16 @@ services:
       dockerfile: backend/deployments/Dockerfile
       target: ingestion
     image: rocket-tracker-ingestion
-    env_file:
-      - .env
     environment:
       DOCKER_ENV: "true"
       DATABASE_PATH: ${DATABASE_PATH:-/app/data/rocket-tracker.db}
+      MQTT_BROKER: ${MQTT_BROKER:-tcp://mqtt:1883}
+      INGESTION_MQTT_CLIENT_ID: ${INGESTION_MQTT_CLIENT_ID:-rocket-tracker-ingestion}
+      INGESTION_MQTT_USERNAME: ${INGESTION_MQTT_USERNAME:-ingestion}
+      INGESTION_MQTT_PASSWORD: ${INGESTION_MQTT_PASSWORD:-}
+      ORBITALRADAR_COOKIE: ${ORBITALRADAR_COOKIE:-}
+      ORBITALRADAR_TOKEN: ${ORBITALRADAR_TOKEN:-}
+      ORBITALRADAR_USER_AGENT: ${ORBITALRADAR_USER_AGENT:-}
     depends_on:
       - mqtt
     volumes:
@@ -62,13 +76,12 @@ services:
     restart: unless-stopped
     
   mqtt:
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.0.22
     container_name: rocket-launch-mqtt
     
     volumes:
-      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/config:/mosquitto/config:ro
       - ./mosquitto/data:/mosquitto/data
-      - ./mosquitto/log:/mosquitto/log
     networks:
       - rocket_tracker_network
     restart: unless-stopped

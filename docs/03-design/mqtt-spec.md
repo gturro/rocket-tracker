@@ -240,10 +240,15 @@ secrets.
 
 ## Security
 
-The broker must require authenticated clients and least-privilege topic ACLs:
-devices should read only their assigned launch topics; backend services receive
-the minimum required rights. Device and service credentials must be provisioned and rotated outside
-this document and never placed in examples, logs, or payloads.
+The broker requires authenticated clients and Dynamic Security topic ACLs.
+Currently, enrolled devices can subscribe to and receive all
+`launch/status/#` messages, and publishing is denied by default. The publisher
+can publish under `launch/status/#`; ingestion can subscribe to and receive
+those messages. This shared device read scope is intentional for the current
+contract and is not a per-device topic restriction. Any future narrower scope
+must be designed together with topic ownership and firmware subscriptions.
+Device and service credentials must be provisioned and rotated securely and
+never placed in examples, logs, or payloads.
 
 For untrusted networks, use MQTT over WebSockets with TLS (`wss`) and verified
 server certificates (or an equivalently protected MQTT/TCP path). The current

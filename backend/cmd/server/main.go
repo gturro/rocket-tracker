@@ -6,14 +6,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
 
+	"github.com/gturro/rocket-tracker/backend/internal/brokerprovisioning"
 	"github.com/gturro/rocket-tracker/backend/internal/database"
 	"github.com/gturro/rocket-tracker/backend/internal/remoteconfig"
+	"github.com/gturro/rocket-tracker/backend/internal/repository"
 	apphttp "github.com/gturro/rocket-tracker/backend/internal/transport/http"
+	appmqtt "github.com/gturro/rocket-tracker/backend/internal/transport/mqtt"
 )
 
 func main() {
@@ -63,7 +67,34 @@ func main() {
 	if err := actions.Load(ctx); err != nil {
 		log.Fatalf("Remote configuration: failed to load pending actions: %v", err)
 	}
-	router := apphttp.NewRouterWithActions(db, ota, actions, os.Getenv("ADMIN_API_TOKEN"))
+	var brokerSync *brokerprovisioning.Service
+	var brokerControl *appmqtt.DynamicSecurityClient
+	if strings.EqualFold(os.Getenv("BROKER_PROVISIONING_READY"), "true") {
+		brokerControl, err = appmqtt.NewDynamicSecurityClient(appmqtt.Options{
+			Broker:   os.Getenv("MQTT_BROKER"),
+			ClientID: "rocket-tracker-dynsec-api",
+			Username: os.Getenv("BROKER_DYNSEC_USERNAME"),
+			Password: os.Getenv("BROKER_DYNSEC_PASSWORD"),
+		})
+		if err != nil {
+			log.Fatalf("Dynamic Security connection: %v", err)
+		}
+		defer brokerControl.Close()
+		brokerSync, err = brokerprovisioning.New(repository.New(db), brokerControl, brokerprovisioning.ServiceCredentials{
+			PublisherUsername: os.Getenv("PUBLISHER_MQTT_USERNAME"),
+			PublisherPassword: os.Getenv("PUBLISHER_MQTT_PASSWORD"),
+			IngestionUsername: os.Getenv("INGESTION_MQTT_USERNAME"),
+			IngestionPassword: os.Getenv("INGESTION_MQTT_PASSWORD"),
+		})
+		if err != nil {
+			log.Fatalf("Dynamic Security configuration: %v", err)
+		}
+		if err := brokerSync.Initialize(ctx); err != nil {
+			log.Fatalf("Dynamic Security initialization: %v", err)
+		}
+		go brokerSync.Run(ctx)
+	}
+	router := apphttp.NewRouterWithBroker(db, ota, actions, os.Getenv("ADMIN_API_TOKEN"), brokerSync)
 
 	serverPort := os.Getenv("HTTP_ADDR")
 	if serverPort == "" {
