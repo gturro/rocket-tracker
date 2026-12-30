@@ -117,12 +117,14 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 			Token string `json:"token"`
 		} `json:"api"`
 		MQTT struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
+			Username       string `json:"username"`
+			Password       string `json:"password"`
+			SubscribeTopic string `json:"subscribe_topic"`
 		} `json:"mqtt"`
 	}
 	post("/api/v1/enrollment/poll", pollRequest, false, http.StatusOK, &delivery)
 	if delivery.State != "credentials_pending" || delivery.DeviceID == "" || delivery.API.Token == "" ||
+		delivery.MQTT.SubscribeTopic != "launch/status" ||
 		delivery.MQTT.Username == "" || delivery.MQTT.Password == "" {
 		t.Fatalf("invalid credential delivery: %+v", delivery)
 	}
@@ -130,9 +132,12 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 		API struct {
 			Token string `json:"token"`
 		} `json:"api"`
+		MQTT struct {
+			SubscribeTopic string `json:"subscribe_topic"`
+		} `json:"mqtt"`
 	}
 	post("/api/v1/enrollment/poll", pollRequest, false, http.StatusOK, &retryDelivery)
-	if retryDelivery.API.Token != delivery.API.Token {
+	if retryDelivery.API.Token != delivery.API.Token || retryDelivery.MQTT.SubscribeTopic != delivery.MQTT.SubscribeTopic {
 		t.Fatal("poll retry returned different credentials")
 	}
 	ack := map[string]any{"enrollment_id": start.ID, "verifier": verifier, "api": map[string]string{"token": delivery.API.Token}}

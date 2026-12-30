@@ -51,8 +51,9 @@ type CredentialDelivery struct {
 		Token string `json:"token"`
 	} `json:"api"`
 	MQTT struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username       string `json:"username"`
+		Password       string `json:"password"`
+		SubscribeTopic string `json:"subscribe_topic"`
 	} `json:"mqtt"`
 	DeviceID string `json:"device_id"`
 }
@@ -471,6 +472,7 @@ func (s *Store) PollEnrollment(ctx context.Context, enrollmentID, verifier strin
 		delivery.API.Token = apiToken
 		delivery.MQTT.Username = mqttUsername
 		delivery.MQTT.Password = mqttPassword
+		delivery.MQTT.SubscribeTopic = "launch/status"
 		plain, err := json.Marshal(delivery)
 		if err != nil {
 			return nil, nil, err
