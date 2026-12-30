@@ -116,6 +116,28 @@ credentials, and sends `/ack` with `enrollment_id`, `verifier`, and
 `api.token`. Acknowledgment returns `state: active`. The API credential
 cannot authenticate before acknowledgment. An expired start or pending
 acknowledgment returns HTTP 410, requiring a new verifier and enrollment.
+Claims do not establish ownership until the device acknowledges its
+credentials. A new enrollment with a new verifier supersedes any incomplete
+enrollment and revokes its pending credentials. An acknowledged device cannot
+be claimed by another customer until its owner completes release.
+
+Release requires compatible firmware and is disabled by default; set
+`DEVICE_RELEASE_ENABLED=true` only after deploying firmware implementing this
+protocol. The owner calls `POST /api/v1/customer/devices/release?device_id=...`
+with the normal customer mutation protections. The API returns a `release_id`
+and retains ownership and credentials while the device is offline. Heartbeats
+indicate pending configuration and `/api/v1/devices/config` repeatedly returns
+`{"releaseCredentials":"<release_id>"}` until release is acknowledged.
+The device must persist the release ID, erase its API and MQTT credentials
+without erasing Wi-Fi or its factory identity, and obtain a fresh enrollment
+challenge. It then posts `factory_id`, `release_id`, `challenge_id`, `nonce`,
+and `signature` to `/api/v1/enrollment/release/ack`. The signature is P-256
+over SHA-256 of `release-v1\n{factory_id}\n{release_id}\n{challenge_id}\n{nonce}`,
+encoded as the same unpadded base64url `r || s` format as enrollment. This
+factory proof works after runtime credentials are erased, including after a
+restart. Retry a lost acknowledgment with a fresh challenge. On acknowledgment
+the API atomically removes ownership, revokes API and broker credentials, and
+clears pending actions. Keep the release ID until acknowledgment succeeds.
 
 Invitation delivery requires `RESEND_API_KEY` and
 `INVITATION_PUBLIC_URL` as an HTTPS origin. `RESEND_FROM` optionally selects
@@ -149,11 +171,10 @@ deletion, and credential management remain backend-only:
   query-based IDs so Unicode and URL-special characters cannot change the
   target device.
 
-Customer ownership transfer revokes the prior owner's device and broker
-credentials and removes pending actions. Factory reset removes runtime
-credentials and Wi-Fi while retaining the factory identity; a new customer
-claim is required afterward. The customer reset route is disabled until
-enrollment readiness is enabled.
+Factory reset removes runtime credentials and Wi-Fi while retaining the factory
+identity; it does not release ownership. Complete the release protocol before
+resetting a device that must be transferred. The customer reset route is
+disabled until enrollment readiness is enabled.
 
 Device IDs retain the registration constraints: 1–96 UTF-8 bytes, no leading
 or trailing whitespace, and no control characters. Duplicate registration

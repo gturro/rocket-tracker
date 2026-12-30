@@ -590,7 +590,7 @@ paths:
       summary: Record a heartbeat and report pending remote configuration
       description: |
         The device is identified only by its bearer token. The server records
-        receipt and checks its process-local pending-action cache.
+        receipt and checks for a pending action or device release.
       responses:
         "200":
           description: A configuration action is pending.
@@ -615,10 +615,10 @@ paths:
       tags:
         - Devices
       operationId: consumeAuthenticatedDeviceConfig
-      summary: Consume the pending remote configuration action
+      summary: Retrieve a pending remote configuration action
       description: |
-        The response is one-time delivery. A successful response consumes the
-        persisted and cached action. Only one action is retained per device.
+        Brightness and reset actions are consumed on delivery. A release takes
+        priority and is returned repeatedly until device acknowledgment.
       responses:
         "200":
           description: One pending action.
@@ -641,6 +641,13 @@ paths:
                       resetNvs:
                         type: boolean
                         const: true
+                  - type: object
+                    required: [releaseCredentials]
+                    additionalProperties: false
+                    properties:
+                      releaseCredentials:
+                        type: string
+                        description: Release ID to retain until release acknowledgment succeeds.
         "204":
           description: No configuration action is pending.
         "401":
@@ -852,11 +859,27 @@ paths:
       description: Submit enrollment_id, verifier, and api.token. A successful response has state "active".
       security: []
       responses:
-        "200": {description: Credentials activated and delivery escrow deleted.}
+        "200": {description: Ownership and credentials activated and delivery escrow deleted.}
         "401": {description: Invalid acknowledgment credentials.}
         "409": {description: Enrollment is not pending acknowledgment.}
         "410": {description: The pending enrollment has expired.}
         "503": {description: Enrollment is disabled or unavailable.}
+  /api/v1/enrollment/release/ack:
+    post:
+      tags: [Devices]
+      summary: Confirm removal of device credentials
+      description: |
+        After erasing runtime credentials, submit factory_id, release_id,
+        challenge_id, nonce, and signature. Sign the SHA-256 digest of
+        `release-v1\n{factory_id}\n{release_id}\n{challenge_id}\n{nonce}`
+        using the enrollment factory key and its r || s encoding. Retry using
+        a fresh challenge. The release ID must survive credential removal.
+      security: []
+      responses:
+        "204": {description: Release completed or already completed.}
+        "401": {description: Invalid factory proof.}
+        "409": {description: Challenge expired or already used, or release conflicts.}
+        "503": {description: Release unavailable.}
   /api/v1/customer/auth/sign-in:
     post:
       tags: [Devices]
@@ -937,7 +960,7 @@ paths:
   /api/v1/customer/claims/status:
     post:
       tags: [Devices]
-      summary: Check an enrollment code and transfer requirement
+      summary: Check an enrollment code and whether the device has an owner
       security:
         - customerCookie: []
       responses:
@@ -948,14 +971,28 @@ paths:
   /api/v1/customer/claims:
     post:
       tags: [Devices]
-      summary: Claim or confirm transfer of an enrollment code
+      summary: Claim an enrollment code
       security:
         - customerCookie: []
-      description: Requires exact Origin and X-CSRF-Token. Confirmed transfer revokes previous access and credentials.
+      description: Requires exact Origin and X-CSRF-Token. An acknowledged owner must complete release before another claim.
       responses:
         "200": {description: Enrollment claimed; provisioning remains pending device acknowledgment.}
-        "409": {description: Explicit transfer confirmation is required or claim was lost concurrently.}
+        "409": {description: Device is owned or the claim was lost concurrently.}
         "503": {description: Enrollment is disabled.}
+  /api/v1/customer/devices/release:
+    post:
+      tags: [Devices]
+      summary: Request release of an owned device
+      security:
+        - customerCookie: []
+      description: |
+        Requires device_id query parameter, exact Origin, X-CSRF-Token, and
+        DEVICE_RELEASE_ENABLED=true. Ownership remains until compatible firmware
+        erases its credentials and acknowledges release using its factory key.
+      responses:
+        "202": {description: Release pending, with release_id and state.}
+        "404": {description: Device is not owned by this customer.}
+        "503": {description: Release is disabled or unavailable.}
   /api/v1/invitations/accept:
     post:
       tags: [Devices]

@@ -1,0 +1,139 @@
+package repository
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"math/big"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func (s *Store) RequestDeviceRelease(ctx context.Context, userID, deviceID string) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var existing string
+	err = tx.QueryRowContext(ctx, `SELECT r.id FROM device_releases r
+		JOIN device_ownership o ON o.device_id=r.device_id AND o.owner_user_id=r.owner_user_id
+		WHERE r.device_id=? AND r.owner_user_id=? AND r.completed_at IS NULL`, deviceID, userID).Scan(&existing)
+	if err == nil {
+		return existing, tx.Commit()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	id := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		SELECT ?,device_id,owner_user_id,? FROM device_ownership WHERE device_id=? AND owner_user_id=?`,
+		id, now, deviceID, userID)
+	if err != nil {
+		return "", err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n != 1 {
+		return "", ErrNotFound
+	}
+	return id, tx.Commit()
+}
+
+func (s *Store) PendingDeviceRelease(ctx context.Context, deviceID string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM device_releases WHERE device_id=? AND completed_at IS NULL`, deviceID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, releaseID, challengeID, nonce string, signature []byte) error {
+	raw, err := base64.RawURLEncoding.DecodeString(nonce)
+	if err != nil || len(raw) != 32 {
+		return ErrNotFound
+	}
+	nonceHash := hashBytes(raw)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var publicKey []byte
+	var deviceID, expires string
+	var consumed, revoked, completed sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT f.public_key,f.stable_device_id,f.revoked_at,c.expires_at,c.consumed_at,r.completed_at
+		FROM factory_devices f JOIN enrollment_challenges c ON c.factory_id=f.factory_id
+		JOIN device_releases r ON r.device_id=f.stable_device_id
+		WHERE f.factory_id=? AND c.id=? AND c.nonce_hash=? AND r.id=?`,
+		factoryID, challengeID, nonceHash[:], releaseID).Scan(&publicKey, &deviceID, &revoked, &expires, &consumed, &completed)
+	if err != nil {
+		return notFound(err)
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, expires)
+	if err != nil {
+		return err
+	}
+	if revoked.Valid || consumed.Valid || !expiry.After(time.Now()) {
+		return ErrConflict
+	}
+	x, y := elliptic.Unmarshal(elliptic.P256(), publicKey)
+	digest := sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + releaseID + "\n" + challengeID + "\n" + nonce))
+	if x == nil || len(signature) != 64 || !ecdsa.Verify(&ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, digest[:],
+		new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:])) {
+		return ErrNotFound
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx, `UPDATE enrollment_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL`, now, challengeID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	if !completed.Valid {
+		result, err = tx.ExecContext(ctx, `DELETE FROM device_ownership WHERE device_id=? AND owner_user_id=(SELECT owner_user_id FROM device_releases WHERE id=?)`, deviceID, releaseID)
+		if err != nil {
+			return err
+		}
+		n, err = result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrConflict
+		}
+		for _, query := range []string{
+			`UPDATE device_credentials SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL`,
+			`UPDATE broker_credentials SET state='revoked',revoked_at=? WHERE device_id=? AND state!='revoked'`,
+			`UPDATE enrollments SET state='revoked',escrow_ciphertext=NULL,escrow_nonce=NULL,ack_token_hash=NULL,updated_at=? WHERE stable_device_id=? AND state IN ('pending','claimed','credentials_pending','active')`,
+		} {
+			if _, err := tx.ExecContext(ctx, query, now, deviceID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_device_actions WHERE device_id=?`, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE device_releases SET completed_at=? WHERE id=?`, now, releaseID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO enrollment_audit(actor_type,device_id,event,created_at) VALUES('device',?,'released',?)`, deviceID, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

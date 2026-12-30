@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 6,
+		"SELECT COUNT(*) FROM schema_migrations": 7,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -56,6 +56,44 @@ func TestSchemaAndSeed(t *testing.T) {
 		t.Errorf("found %d Chang Zheng names without a matching Long March alias", unpairedChangZheng)
 	}
 }
+
+func TestReleaseMigrationRemovesOnlyUnacknowledgedOwnership(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE device_releases;
+		INSERT INTO users(id,email,password_hash,role,created_at,updated_at)
+			VALUES('owner','owner@example.com','hash','customer','now','now');
+		INSERT INTO devices(id,created_at,updated_at) VALUES
+			('pending','now','now'),('active','now','now'),('legacy','now','now');
+		INSERT INTO factory_devices(factory_id,public_key,stable_device_id,created_at,updated_at)
+			VALUES('pending',zeroblob(65),'pending','now','now'),
+			('active',zeroblob(65),'active','now','now');
+		INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)
+			VALUES('pending','owner','now','now'),('active','owner','now','now'),('legacy','owner','now','now');
+		INSERT INTO enrollments(id,factory_id,verifier_hash,code_hash,code_ciphertext,code_nonce,stable_device_id,owner_user_id,state,expires_at,created_at,updated_at)
+			VALUES('pending','pending',randomblob(32),randomblob(32),X'01',X'01','pending','owner','credentials_pending','later','now','now'),
+			('active','active',randomblob(32),randomblob(32),X'01',X'01','active','owner','active','later','now','now');`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrations.ReadFile("migrations/007_device_release.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	for device, want := range map[string]int{"pending": 0, "active": 1, "legacy": 1} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_ownership WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
+			t.Errorf("%s ownership: got %d, want %d, error %v", device, count, want, err)
+		}
+	}
+}
+
 func TestReopenPreservesDataAndForeignKeys(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "database.db")

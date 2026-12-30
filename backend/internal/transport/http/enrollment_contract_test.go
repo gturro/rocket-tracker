@@ -21,6 +21,8 @@ import (
 func TestP256EnrollmentHTTPContract(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+	t.Setenv("DASHBOARD_PUBLIC_ORIGIN", "https://dashboard.test")
+	t.Setenv("DEVICE_RELEASE_ENABLED", "true")
 	db, err := database.Open(ctx, ":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -160,4 +162,51 @@ func TestP256EnrollmentHTTPContract(t *testing.T) {
 		t.Fatalf("ack state: %+v", result)
 	}
 	post("/api/v1/enrollment/ack", ack, false, http.StatusOK, &result)
+	session, _, err := store.SignInCustomer(ctx, "enrollment@example.com", "password-at-least-twelve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseRequest := httptest.NewRequest(http.MethodPost, "/api/v1/customer/devices/release?device_id="+delivery.DeviceID, nil)
+	releaseRequest.AddCookie(&http.Cookie{Name: "customer_session", Value: session.Token})
+	releaseRequest.Header.Set("Origin", "https://dashboard.test")
+	releaseRequest.Header.Set("X-CSRF-Token", session.CSRFToken)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, releaseRequest)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("release request: %d %s", response.Code, response.Body)
+	}
+	var release struct {
+		ID string `json:"release_id"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &release); err != nil || release.ID == "" {
+		t.Fatalf("release response: %+v, %v", release, err)
+	}
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/devices/config", nil)
+		req.Header.Set("Authorization", "Bearer "+delivery.API.Token)
+		response = httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != http.StatusOK || response.Body.String() != "{\"releaseCredentials\":\""+release.ID+"\"}\n" {
+			t.Fatalf("release config: %d %s", response.Code, response.Body)
+		}
+	}
+	post("/api/v1/enrollment/challenge", map[string]string{"factory_id": factoryID}, false, http.StatusCreated, &challenge)
+	digest = sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + release.ID + "\n" + challenge.ID + "\n" + challenge.Nonce))
+	r, s, err = ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	post("/api/v1/enrollment/release/ack", map[string]string{
+		"factory_id": factoryID, "release_id": release.ID, "challenge_id": challenge.ID,
+		"nonce": challenge.Nonce, "signature": base64.RawURLEncoding.EncodeToString(signature),
+	}, false, http.StatusNoContent, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/devices/config", nil)
+	req.Header.Set("Authorization", "Bearer "+delivery.API.Token)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("released credential: %d %s", response.Code, response.Body)
+	}
 }
