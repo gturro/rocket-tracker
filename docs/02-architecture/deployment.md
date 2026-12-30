@@ -71,7 +71,7 @@ ACLs are provisioned independently.
 For staged rotation, issue a second token, install it on the device, verify
 access, then revoke the old credential by ID. If compromised, use `revoke-all`
 and issue a replacement securely. Device bearer tokens permit compact launch
-reads, only their own heartbeat, their own OTA releases, and the shared test
+reads, only their own heartbeat, OTA releases, and the shared test
 launch-time override; all other API routes are denied. Invalid
 tokens receive 401, forbidden operations 403, and unavailable authentication
 storage 503. `/health` is public. HTTP admin authentication is not implemented.
@@ -94,11 +94,22 @@ is ignored by Git and excluded from Docker build contexts.
 
 Each device polls `GET /api/v1/ota/manifest` and downloads
 `GET /api/v1/ota/firmware/<version>` with its existing bearer token. The API
-uses the authenticated identity, not a caller-supplied device ID, to select
-files. It constructs the manifest URL from `OTA_PUBLIC_ORIGIN` and calculates
-the image SHA-256. Missing releases return 404; disabled OTA returns 503.
+constructs the manifest URL from `OTA_PUBLIC_ORIGIN` and calculates the image
+SHA-256. Missing releases return 404; disabled OTA returns 503.
 
-For a local server, from the repository root run
+`OTA_RELEASE_MODE` selects the release layout:
+
+- `global` (the default): all authenticated devices receive the same release,
+  stored directly in `OTA_STORAGE_DIR` as `version.txt` and `<version>.bin`.
+- `per-device`: the API uses the authenticated identity, not a caller-supplied
+  device ID, to select a separate release directory as described below.
+
+**Global releases are downloadable by every authenticated device.** Do not use
+global mode for firmware containing device-specific credentials or configuration:
+every device would receive them. Existing per-device installations must set
+`OTA_RELEASE_MODE=per-device` to keep using their existing directories.
+
+For a local server using per-device mode, from the repository root run
 `bash firmware/scripts/release-ota.sh <version>`. It updates the configured
 version, builds for the configured device and publishes the image and version
 marker. See [firmware development](../../firmware/FIRMWARE_DEVELOPMENT.md)
@@ -106,12 +117,15 @@ for prerequisites, validation limits and failure behavior.
 
 Alternatively, publish manually:
 
-1. Build separately for the intended device, preserving its Wi-Fi, MQTT and API
-   credentials and increasing its positive integer `OTA_FIRMWARE_VERSION`.
-   The build's version must match the published version.
-2. Compute the directory name as the lowercase SHA-256 of the exact UTF-8
-   device ID, with no newline: `printf %s "$DEVICE_ID" | shasum -a 256`.
-   Create `ota-releases/<digest>/` with access restricted to administrators.
+1. Build firmware appropriate for the selected mode and increase its positive
+   integer `OTA_FIRMWARE_VERSION`. The build's version must match the published
+   version. For per-device mode, preserve that device's Wi-Fi, MQTT and API
+   credentials; for global mode, do not embed device-specific credentials.
+2. In per-device mode, compute the directory name as the lowercase SHA-256 of
+   the exact UTF-8 device ID, with no newline:
+   `printf %s "$DEVICE_ID" | shasum -a 256`. Create `ota-releases/<digest>/`
+   with access restricted to administrators. In global mode, use
+   `ota-releases/` directly instead.
 3. Copy `.pio/build/esp32-c3/firmware.bin` to a temporary file in that
    directory, then rename it to `<version>.bin`. Never overwrite a published
    version; keep older images while downloads may be in flight.

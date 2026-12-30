@@ -12,6 +12,7 @@ services:
       DATABASE_PATH: ${DATABASE_PATH:-/app/data/rocket-tracker.db}
       OTA_STORAGE_DIR: ${OTA_STORAGE_DIR:-}
       OTA_PUBLIC_ORIGIN: ${OTA_PUBLIC_ORIGIN:-}
+      OTA_RELEASE_MODE: ${OTA_RELEASE_MODE:-global}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     depends_on:
       - mqtt
