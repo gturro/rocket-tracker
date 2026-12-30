@@ -3,6 +3,7 @@ package remoteconfig
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 
@@ -19,12 +20,36 @@ func TestParsePayload(t *testing.T) {
 		{"brightness minimum", `{"brightness":0}`, false},
 		{"brightness maximum", `{"brightness":255}`, false},
 		{"reset", `{"resetNvs":true}`, false},
+		{"timezone", `{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`, false},
+		{"time format 12-hour", `{"timeFormat":"12-hour"}`, false},
+		{"time format 24-hour", `{"timeFormat":"24-hour"}`, false},
+		{"date format day first", `{"dateFormat":"DD/MM"}`, false},
+		{"date format month first", `{"dateFormat":"MM/DD"}`, false},
+		{"date format ISO", `{"dateFormat":"YYYY-MM-DD"}`, false},
+		{"night schedule crossing midnight", `{"nightBrightness":{"enabled":true,"start":"22:30","end":"06:15","brightness":0}}`, false},
+		{"disabled night schedule", `{"nightBrightness":{"enabled":false,"start":"22:30","end":"06:15","brightness":255}}`, false},
+		{"wifi network", `{"wifi":{"ssid":"Rocket WiFi","password":"password123"}}`, false},
+		{"open wifi network", `{"wifi":{"ssid":"Open Network","password":""}}`, false},
 		{"negative", `{"brightness":-1}`, true},
 		{"too high", `{"brightness":256}`, true},
 		{"fraction", `{"brightness":12.5}`, true},
 		{"string", `{"brightness":"128"}`, true},
 		{"null", `{"brightness":null}`, true},
 		{"reset false", `{"resetNvs":false}`, true},
+		{"unknown timezone", `{"timezone":{"name":"Not/A_Real_Zone","posixRule":"UTC0"}}`, true},
+		{"missing posix rule", `{"timezone":{"name":"UTC","posixRule":""}}`, true},
+		{"whitespace in posix rule", `{"timezone":{"name":"UTC","posixRule":"UTC 0"}}`, true},
+		{"timezone extra field", `{"timezone":{"name":"UTC","posixRule":"UTC0","offset":0}}`, true},
+		{"invalid time format", `{"timeFormat":"12h"}`, true},
+		{"invalid date format", `{"dateFormat":"MM-YYYY-DD"}`, true},
+		{"invalid local time", `{"nightBrightness":{"enabled":true,"start":"24:00","end":"06:00","brightness":10}}`, true},
+		{"equal schedule times", `{"nightBrightness":{"enabled":true,"start":"22:00","end":"22:00","brightness":10}}`, true},
+		{"missing night schedule field", `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00"}}`, true},
+		{"invalid night brightness", `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":256}}`, true},
+		{"empty wifi SSID", `{"wifi":{"ssid":"","password":"password123"}}`, true},
+		{"SSID over 32 bytes", `{"wifi":{"ssid":"` + strings.Repeat("s", 33) + `","password":""}}`, true},
+		{"missing wifi password", `{"wifi":{"ssid":"Rocket WiFi"}}`, true},
+		{"password over 64 bytes", `{"wifi":{"ssid":"Rocket WiFi","password":"` + strings.Repeat("p", 65) + `"}}`, true},
 		{"unknown", `{"contrast":128}`, true},
 		{"extra field", `{"brightness":128,"resetNvs":true}`, true},
 		{"array", `[]`, true},

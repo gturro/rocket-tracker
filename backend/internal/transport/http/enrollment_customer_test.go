@@ -132,6 +132,23 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	if queued.Code != http.StatusNoContent || !actions.Pending("owned-device") {
 		t.Fatalf("owner action: status=%d pending=%v body=%s", queued.Code, actions.Pending("owned-device"), queued.Body)
 	}
+	wifiConfig := `{"wifi":{"ssid":"Rocket WiFi","password":"new-password"}}`
+	queuedConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, wifiConfig,
+		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
+	if queuedConfig.Code != http.StatusNoContent || !actions.Pending("owned-device") {
+		t.Fatalf("owner config action: status=%d pending=%v body=%s",
+			queuedConfig.Code, actions.Pending("owned-device"), queuedConfig.Body)
+	}
+	consumedConfig, ok, err := actions.Consume(ctx, "owned-device")
+	if err != nil || !ok || string(consumedConfig) != wifiConfig {
+		t.Fatalf("owner config payload = %s, ok=%v, err=%v", consumedConfig, ok, err)
+	}
+	resetThroughConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, `{"resetNvs":true}`,
+		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
+	if resetThroughConfig.Code != http.StatusBadRequest || actions.Pending("owned-device") {
+		t.Fatalf("factory reset bypassed enrollment gate: status=%d pending=%v body=%s",
+			resetThroughConfig.Code, actions.Pending("owned-device"), resetThroughConfig.Body)
+	}
 
 	otherQuery := url.Values{"device_id": {"another-device"}}.Encode()
 	otherAction := request(http.MethodPut, "/api/v1/customer/devices/brightness?"+otherQuery, `{"brightness":1}`,

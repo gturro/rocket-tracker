@@ -58,7 +58,15 @@ provider credentials.
 - `POST /api/v1/devices/heartbeat` — own device token required; returns
   `204` with no action or `200 {"config":true}` when an action is pending
 - `GET /api/v1/devices/config` — own device token required; returns one pending
-  `{"brightness":N}` or `{"resetNvs":true}` payload, then consumes it
+  configuration action, then consumes it. Supported payloads include
+  `{"brightness":N}` (`N` from 0 through 255),
+  `{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`,
+  `{"timeFormat":"12-hour"}` or `{"timeFormat":"24-hour"}`,
+  `{"dateFormat":"DD/MM"}`, `{"dateFormat":"MM/DD"}`, or
+  `{"dateFormat":"YYYY-MM-DD"}`,
+  `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":32}}`,
+  `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`, and
+  `{"resetNvs":true}`. Only one action is returned per response.
 - `POST /api/v1/devices/{device_id}/heartbeat` — legacy compatibility route;
   the bearer token must match the path device
 - `POST /api/v1/testlaunch/time` — device bearer token required; send
@@ -66,12 +74,23 @@ provider credentials.
   for testing. The override is shared by devices in the API process, is
   discarded on restart, and does not change the stored schedule.
 - `PUT /api/v1/admin/devices/{device_id}/config` — `Bearer <ADMIN_API_TOKEN>`
-  admin authorization; accepts exactly `{"brightness":N}` or
+  admin authorization; accepts exactly one supported configuration action or
   `{"resetNvs":true}`
 - `PUT /api/v1/admin/devices/{device_id}/brightness` — admin authorization;
   accepts `{"brightness":N}` with `N` from 0 through 255
 - `POST /api/v1/admin/devices/{device_id}/reset-nvs` — admin authorization;
   queues `{"resetNvs":true}`
+- `PUT /api/v1/customer/devices/config?device_id=...` — customer session,
+  exact dashboard Origin, and CSRF token required; queues one supported
+  firmware configuration action for an owned device. Factory reset remains
+  on the enrollment-gated reset endpoint.
+
+Timezone names must resolve as IANA zones; the POSIX rule is passed to the
+device and must be non-empty ASCII without whitespace. Night schedule times
+are local `HH:MM`, must differ, and may cross midnight. Wi-Fi SSIDs are 1–32
+bytes; passwords are at most 64 bytes (empty for an open network). The device
+retains its existing Wi-Fi credentials unless it successfully connects using
+the new network credentials.
 
 Set `ADMIN_API_TOKEN` to enable administrative configuration endpoints.
 Other device API operations are denied. MQTT credentials and ACLs are separate

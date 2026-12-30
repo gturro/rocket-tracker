@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/gturro/rocket-tracker/backend/internal/repository"
 )
@@ -105,11 +107,134 @@ func ParsePayload(raw []byte) (json.RawMessage, error) {
 				return nil, errors.New("resetNvs must be true")
 			}
 			return json.RawMessage(`{"resetNvs":true}`), nil
+		case "timezone":
+			var action struct {
+				Name      string `json:"name"`
+				POSIXRule string `json:"posixRule"`
+			}
+			if err := decodeAction(value, &action); err != nil {
+				return nil, errors.New("timezone must contain only name and posixRule")
+			}
+			if action.Name == "" || len(action.Name) > 255 || strings.TrimSpace(action.Name) != action.Name || action.Name == "Local" {
+				return nil, errors.New("timezone name must be a valid IANA timezone")
+			}
+			if _, err := time.LoadLocation(action.Name); err != nil {
+				return nil, errors.New("timezone name must be a valid IANA timezone")
+			}
+			if action.POSIXRule == "" || len(action.POSIXRule) > 128 || !isPOSIXRuleText(action.POSIXRule) {
+				return nil, errors.New("timezone posixRule must be non-empty ASCII without whitespace")
+			}
+			return marshalAction(name, action)
+		case "timeFormat":
+			var action string
+			if err := json.Unmarshal(value, &action); err != nil {
+				return nil, errors.New("timeFormat must be 12-hour or 24-hour")
+			}
+			if action != "12-hour" && action != "24-hour" {
+				return nil, errors.New("timeFormat must be 12-hour or 24-hour")
+			}
+			return marshalAction(name, action)
+		case "dateFormat":
+			var action string
+			if err := json.Unmarshal(value, &action); err != nil {
+				return nil, errors.New("dateFormat must be DD/MM, MM/DD, or YYYY-MM-DD")
+			}
+			switch action {
+			case "DD/MM", "MM/DD", "YYYY-MM-DD":
+				return marshalAction(name, action)
+			default:
+				return nil, errors.New("dateFormat must be DD/MM, MM/DD, or YYYY-MM-DD")
+			}
+		case "nightBrightness":
+			var request struct {
+				Enabled    *bool   `json:"enabled"`
+				Start      *string `json:"start"`
+				End        *string `json:"end"`
+				Brightness *int    `json:"brightness"`
+			}
+			if err := decodeAction(value, &request); err != nil {
+				return nil, errors.New("nightBrightness has invalid fields")
+			}
+			if request.Enabled == nil || request.Start == nil || request.End == nil || request.Brightness == nil {
+				return nil, errors.New("nightBrightness requires enabled, start, end, and brightness")
+			}
+			if !validLocalTime(*request.Start) || !validLocalTime(*request.End) {
+				return nil, errors.New("nightBrightness start and end must use HH:MM")
+			}
+			if *request.Start == *request.End {
+				return nil, errors.New("nightBrightness start and end must differ")
+			}
+			if *request.Brightness < 0 || *request.Brightness > 255 {
+				return nil, errors.New("nightBrightness brightness must be between 0 and 255")
+			}
+			action := struct {
+				Enabled    bool   `json:"enabled"`
+				Start      string `json:"start"`
+				End        string `json:"end"`
+				Brightness int    `json:"brightness"`
+			}{*request.Enabled, *request.Start, *request.End, *request.Brightness}
+			return marshalAction(name, action)
+		case "wifi":
+			var request struct {
+				SSID     *string `json:"ssid"`
+				Password *string `json:"password"`
+			}
+			if err := decodeAction(value, &request); err != nil {
+				return nil, errors.New("wifi must contain only ssid and password")
+			}
+			if request.SSID == nil || request.Password == nil {
+				return nil, errors.New("wifi requires ssid and password")
+			}
+			if len(*request.SSID) == 0 || len(*request.SSID) > 32 || strings.IndexByte(*request.SSID, 0) >= 0 {
+				return nil, errors.New("wifi ssid must contain 1 to 32 bytes")
+			}
+			if len(*request.Password) > 64 || strings.IndexByte(*request.Password, 0) >= 0 {
+				return nil, errors.New("wifi password must contain at most 64 bytes and no NUL")
+			}
+			return marshalAction(name, struct {
+				SSID     string `json:"ssid"`
+				Password string `json:"password"`
+			}{*request.SSID, *request.Password})
 		default:
 			return nil, errors.New("unknown action field")
 		}
 	}
 	return nil, errors.New("invalid action")
+}
+
+func decodeAction(raw json.RawMessage, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return errors.New("invalid trailing JSON")
+	}
+	return nil
+}
+
+func marshalAction(name string, value any) (json.RawMessage, error) {
+	payload, err := json.Marshal(map[string]any{name: value})
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+func isPOSIXRuleText(rule string) bool {
+	for _, char := range rule {
+		if char < '!' || char > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func validLocalTime(value string) bool {
+	parsed, err := time.Parse("15:04", value)
+	return err == nil && parsed.Format("15:04") == value
 }
 
 func (s *Store) SetBrightness(ctx context.Context, deviceID string, brightness int) error {

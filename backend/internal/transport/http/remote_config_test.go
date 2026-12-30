@@ -60,7 +60,7 @@ func TestRemoteConfigHeartbeatAndOneTimeConsumption(t *testing.T) {
 			w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", token); w.Code != http.StatusOK ||
-		w.Body.String() != `{"brightness":192}` {
+		w.Body.String() != `{"brightness":192}` || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("config: status=%d body=%q", w.Code, w.Body.String())
 	}
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", token); w.Code != http.StatusNoContent ||
@@ -164,6 +164,22 @@ func TestAdminConfigEndpoints(t *testing.T) {
 	if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", deviceToken); w.Code != http.StatusOK ||
 		w.Body.String() != `{"resetNvs":true}` {
 		t.Fatalf("consume reset: status=%d body=%q", w.Code, w.Body.String())
+	}
+	for _, payload := range []string{
+		`{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`,
+		`{"timeFormat":"24-hour"}`,
+		`{"dateFormat":"YYYY-MM-DD"}`,
+		`{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":16}}`,
+		`{"wifi":{"ssid":"Rocket WiFi","password":"new-password"}}`,
+	} {
+		if w := request(http.MethodPut, "/api/v1/admin/devices/device-a/config", "admin-secret", payload); w.Code != http.StatusNoContent {
+			t.Fatalf("queue config %s: %d %s", payload, w.Code, w.Body)
+		}
+		if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", deviceToken); w.Code != http.StatusOK ||
+			strings.TrimSpace(w.Body.String()) != payload || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("consume config %s: status=%d body=%q cache=%q",
+				payload, w.Code, w.Body.String(), w.Header().Get("Cache-Control"))
+		}
 	}
 	if w := request(http.MethodPut, "/api/v1/admin/devices/missing/config", "admin-secret", `{"brightness":128}`); w.Code != http.StatusNotFound {
 		t.Fatalf("missing device: %d %s", w.Code, w.Body)
