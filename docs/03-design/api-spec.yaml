@@ -68,7 +68,9 @@ paths:
                 required: [id, rocket, mission, net, location, simulated, events, trajectory]
                 properties:
                   id: {type: string}
-                  rocket: {type: string}
+                  rocket:
+                    type: string
+                    description: Provider vehicle name; falls back to the family name for launches not yet resynchronized.
                   mission: {type: string}
                   net: {type: string}
                   location: {type: string}
@@ -227,22 +229,7 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-                - type: object
-                  required: [brightness]
-                  additionalProperties: false
-                  properties:
-                    brightness:
-                      type: integer
-                      minimum: 0
-                      maximum: 255
-                - type: object
-                  required: [resetNvs]
-                  additionalProperties: false
-                  properties:
-                    resetNvs:
-                      type: boolean
-                      const: true
+              $ref: "#/components/schemas/DeviceConfigAction"
       responses:
         "204":
           description: Action queued.
@@ -254,6 +241,25 @@ paths:
           description: Device not found.
         "500":
           description: Configuration storage unavailable.
+  /api/v1/admin/devices/initial-config:
+    get:
+      tags: [Devices]
+      summary: Retrieve a device's initial configuration template
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "200":
+          description: Assumed initial template, not confirmed current settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No template exists for this older device.}
+        "401": {description: Missing or invalid administrator credentials.}
+        "404": {description: Device not found.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/admin/devices/{device_id}/brightness:
     put:
       tags:
@@ -285,26 +291,6 @@ paths:
           description: Brightness action queued.
         "400":
           description: Invalid brightness.
-        "401":
-          description: Missing or invalid admin bearer token.
-        "404":
-          description: Device not found.
-  /api/v1/admin/devices/{device_id}/reset-nvs:
-    post:
-      tags:
-        - Devices
-      summary: Queue an NVS reset action
-      security:
-        - adminBearer: []
-      parameters:
-        - name: device_id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        "204":
-          description: NVS reset action queued.
         "401":
           description: Missing or invalid admin bearer token.
         "404":
@@ -562,26 +548,27 @@ paths:
           description: Device not found.
         "500":
           description: Action could not be queued.
-  /api/v1/admin/devices/reset-nvs:
-    post:
+  /api/v1/devices/initial-config:
+    get:
       tags: [Devices]
-      operationId: queueNVSResetByDeviceID
-      summary: Queue NVS reset using a query-based device ID
+      summary: Retrieve this device's initial configuration template
+      description: |
+        After enrollment acknowledgment, compatible firmware may fetch and
+        apply this repeatable template. It is not a pending action and does
+        not confirm successful application. Devices registered before the
+        template feature have no template.
       security:
-        - adminBearer: []
-      parameters:
-        - $ref: "#/components/parameters/AdminDeviceID"
+        - deviceBearer: []
       responses:
-        "204":
-          description: NVS reset queued, not confirmed applied.
-        "400":
-          description: Invalid device ID.
-        "401":
-          description: Missing or invalid admin bearer token.
-        "404":
-          description: Device not found.
-        "500":
-          description: Action could not be queued.
+        "200":
+          description: Assumed initial template.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No initial template exists.}
+        "401": {description: Missing or invalid device credentials.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/devices/heartbeat:
     post:
       tags:
@@ -617,8 +604,13 @@ paths:
       operationId: consumeAuthenticatedDeviceConfig
       summary: Retrieve a pending remote configuration action
       description: |
-        Brightness and reset actions are consumed on delivery. A release takes
+        A configuration action is consumed on delivery. Different settings
+        can be pending together; a newer value replaces the pending value for
+        the same setting. A release takes
         priority and is returned repeatedly until device acknowledgment.
+        Responses use Cache-Control: no-store because Wi-Fi updates may contain
+        credentials. The device is responsible for retaining old Wi-Fi
+        credentials until it confirms a connection to the new network.
       responses:
         "200":
           description: One pending action.
@@ -626,21 +618,7 @@ paths:
             application/json:
               schema:
                 oneOf:
-                  - type: object
-                    required: [brightness]
-                    additionalProperties: false
-                    properties:
-                      brightness:
-                        type: integer
-                        minimum: 0
-                        maximum: 255
-                  - type: object
-                    required: [resetNvs]
-                    additionalProperties: false
-                    properties:
-                      resetNvs:
-                        type: boolean
-                        const: true
+                  - $ref: "#/components/schemas/DeviceConfigAction"
                   - type: object
                     required: [releaseCredentials]
                     additionalProperties: false
@@ -925,7 +903,19 @@ paths:
       security:
         - customerCookie: []
       responses:
-        "200": {description: Stable device IDs owned by the account.}
+        "200":
+          description: Owned devices with assumed saved configurations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices, poll_interval_seconds]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CustomerDevice"
+                  poll_interval_seconds: {type: integer}
         "401": {description: Missing or expired customer session.}
     patch:
       tags: [Devices]
@@ -936,6 +926,26 @@ paths:
       responses:
         "200": {description: Updated device.}
         "404": {description: Device is not owned by this customer.}
+  /api/v1/customer/devices/initial-config:
+    get:
+      tags: [Devices]
+      summary: Retrieve an owned device's initial configuration template
+      description: The template is assumed, not confirmed or kept in sync with later actions.
+      security:
+        - customerCookie: []
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      responses:
+        "200":
+          description: Assumed initial template.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitialDeviceConfiguration"
+        "204": {description: No template exists for this older device.}
+        "401": {description: Missing or expired customer session.}
+        "404": {description: Device is not owned by this customer.}
+        "503": {description: Initial configuration unavailable.}
   /api/v1/customer/devices/brightness:
     put:
       tags: [Devices]
@@ -946,17 +956,32 @@ paths:
       responses:
         "204": {description: Action queued.}
         "404": {description: Device is not owned by this customer.}
-  /api/v1/customer/devices/reset-nvs:
-    post:
+  /api/v1/customer/devices/config:
+    put:
       tags: [Devices]
-      summary: Queue a factory reset for an owned device
+      operationId: queueOwnedDeviceConfig
+      summary: Queue one supported configuration action for an owned device
       security:
         - customerCookie: []
-      description: Requires exact Origin and X-CSRF-Token. Reset removes runtime credentials and Wi-Fi.
+      description: |
+        Requires exact Origin and X-CSRF-Token; device_id is a query parameter.
+        Wi-Fi passwords are delivered only through the authenticated device
+        configuration endpoint.
+      parameters:
+        - $ref: "#/components/parameters/AdminDeviceID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceConfigAction"
       responses:
-        "204": {description: Reset queued, not confirmed applied.}
+        "204": {description: Configuration action queued, not confirmed applied.}
+        "400": {description: Invalid or unsupported customer configuration action.}
+        "401": {description: Missing or expired customer session.}
         "404": {description: Device is not owned by this customer.}
-        "503": {description: Enrollment readiness is disabled.}
+        "403": {description: Origin or CSRF validation failed.}
+        "503": {description: Device action storage unavailable.}
   /api/v1/customer/claims/status:
     post:
       tags: [Devices]
@@ -1074,10 +1099,158 @@ components:
       scheme: bearer
       description: Per-device token provisioned by the operator CLI.
   schemas:
+    InitialDeviceConfiguration:
+      type: object
+      additionalProperties: false
+      required: [status, configuration]
+      properties:
+        status:
+          type: string
+          const: assumed
+          description: The device has not confirmed application of the template.
+        configuration:
+          type: object
+          additionalProperties: false
+          required: [brightness, timezone, timeFormat, dateFormat, nightBrightness]
+          properties:
+            brightness:
+              type: integer
+              minimum: 0
+              maximum: 255
+            timezone:
+              type: object
+              additionalProperties: false
+              required: [name, posixRule]
+              properties:
+                name: {type: string}
+                posixRule: {type: string}
+            timeFormat:
+              type: string
+              enum: ["12-hour", "24-hour"]
+            dateFormat:
+              type: string
+              enum: ["DD/MM", "MM/DD", "YYYY-MM-DD"]
+            nightBrightness:
+              type: object
+              additionalProperties: false
+              required: [enabled, start, end, brightness]
+              properties:
+                enabled: {type: boolean}
+                start: {type: string, pattern: '^\d{2}:\d{2}$'}
+                end: {type: string, pattern: '^\d{2}:\d{2}$'}
+                brightness: {type: integer, minimum: 0, maximum: 255}
+    DeviceConfigAction:
+      oneOf:
+        - type: object
+          required: [brightness]
+          additionalProperties: false
+          properties:
+            brightness:
+              type: integer
+              minimum: 0
+              maximum: 255
+              description: Daytime brightness.
+        - type: object
+          required: [timezone]
+          additionalProperties: false
+          properties:
+            timezone:
+              type: object
+              required: [name, posixRule]
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: Valid IANA timezone name.
+                posixRule:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  pattern: "^[!-~]+$"
+                  description: POSIX timezone rule passed through to the firmware.
+        - type: object
+          required: [timeFormat]
+          additionalProperties: false
+          properties:
+            timeFormat:
+              type: string
+              enum: ["12-hour", "24-hour"]
+        - type: object
+          required: [dateFormat]
+          additionalProperties: false
+          properties:
+            dateFormat:
+              type: string
+              enum: ["DD/MM", "MM/DD", "YYYY-MM-DD"]
+        - type: object
+          required: [nightBrightness]
+          additionalProperties: false
+          properties:
+            nightBrightness:
+              type: object
+              required: [enabled, start, end, brightness]
+              additionalProperties: false
+              properties:
+                enabled:
+                  type: boolean
+                start:
+                  type: string
+                  pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+                  description: Local start time in HH:MM.
+                end:
+                  type: string
+                  pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+                  description: Local end time in HH:MM; may be earlier than start to cross midnight.
+                brightness:
+                  type: integer
+                  minimum: 0
+                  maximum: 255
+                  description: Nighttime brightness.
+        - type: object
+          required: [wifi]
+          additionalProperties: false
+          properties:
+            wifi:
+              type: object
+              required: [ssid, password]
+              additionalProperties: false
+              properties:
+                ssid:
+                  type: string
+                  minLength: 1
+                  maxLength: 32
+                  description: Network SSID, limited to 32 UTF-8 bytes by the backend.
+                password:
+                  type: string
+                  maxLength: 64
+                  description: Network password, limited to 64 UTF-8 bytes; empty is allowed for open networks and NUL is rejected.
+    SavedDeviceConfiguration:
+      type: object
+      description: Last requested settings, not confirmed device state; fields may be absent.
+      additionalProperties: false
+      properties:
+        brightness:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/brightness"
+        timezone:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/timezone"
+        timeFormat:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/timeFormat"
+        dateFormat:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/dateFormat"
+        nightBrightness:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/nightBrightness"
+        wifi:
+          type: object
+          additionalProperties: false
+          required: [ssid]
+          properties:
+            ssid: {type: string}
     AdminDevice:
       type: object
       additionalProperties: false
-      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at]
+      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at, configuration, configuration_status]
       properties:
         id:
           type: string
@@ -1095,6 +1268,28 @@ components:
           $ref: "#/components/schemas/UtcTimestamp"
         updated_at:
           $ref: "#/components/schemas/UtcTimestamp"
+        configuration:
+          oneOf:
+            - $ref: "#/components/schemas/SavedDeviceConfiguration"
+            - type: "null"
+        configuration_status:
+          oneOf:
+            - type: string
+              const: assumed
+            - type: "null"
+    CustomerDevice:
+      type: object
+      additionalProperties: false
+      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at, configuration, configuration_status, enrollment_state]
+      properties:
+        id: {$ref: "#/components/schemas/AdminDevice/properties/id"}
+        display_name: {$ref: "#/components/schemas/AdminDevice/properties/display_name"}
+        last_heartbeat_received_at: {$ref: "#/components/schemas/AdminDevice/properties/last_heartbeat_received_at"}
+        created_at: {$ref: "#/components/schemas/AdminDevice/properties/created_at"}
+        updated_at: {$ref: "#/components/schemas/AdminDevice/properties/updated_at"}
+        configuration: {$ref: "#/components/schemas/AdminDevice/properties/configuration"}
+        configuration_status: {$ref: "#/components/schemas/AdminDevice/properties/configuration_status"}
+        enrollment_state: {type: string}
     AdminCredential:
       type: object
       additionalProperties: false

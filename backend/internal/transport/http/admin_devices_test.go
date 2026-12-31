@@ -72,6 +72,11 @@ func TestAdminDeviceAndCredentialLifecycle(t *testing.T) {
 	if response := request(http.MethodPut, "/api/v1/admin/devices/brightness?"+query, `{"brightness":128}`, true); response.Code != http.StatusNoContent {
 		t.Fatalf("queue brightness: status=%d body=%s", response.Code, response.Body)
 	}
+	if response := request(http.MethodGet, "/api/v1/admin/devices", "", true); response.Code != http.StatusOK ||
+		!strings.Contains(response.Body.String(), `"configuration_status":"assumed"`) ||
+		!strings.Contains(response.Body.String(), `"brightness":128`) {
+		t.Fatalf("admin saved configuration: status=%d body=%s", response.Code, response.Body)
+	}
 	credentialResponse := request(http.MethodPost, "/api/v1/admin/credentials?"+query, "", true)
 	if credentialResponse.Code != http.StatusCreated {
 		t.Fatalf("issue credential: status=%d body=%s", credentialResponse.Code, credentialResponse.Body)

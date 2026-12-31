@@ -294,6 +294,244 @@ func TestAdminCancelEnrollmentHTTP(t *testing.T) {
 	}
 }
 
+func TestAdminAndOwnerDeviceReleaseHTTP(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("ENROLLMENT_ESCROW_KEY", base64.RawStdEncoding.EncodeToString(make([]byte, 32)))
+	t.Setenv("DASHBOARD_PUBLIC_ORIGIN", "https://dashboard.test")
+	t.Setenv("DEVICE_RELEASE_ENABLED", "true")
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	owner, err := store.CreateAdminOrCustomer(ctx, "release-owner@example.com", "password-at-least-twelve", "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.CreateAdminOrCustomer(ctx, "release-other@example.com", "password-at-least-twelve", "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerSession, _, err := store.SignInCustomer(ctx, owner.Email, "password-at-least-twelve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSession, _, err := store.SignInCustomer(ctx, other.Email, "password-at-least-twelve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factoryID = "admin-release"
+	deviceID, err := store.RegisterFactoryDevice(ctx, factoryID, elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)
+		VALUES(?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, deviceID, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := store.IssueDeviceToken(ctx, deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO broker_credentials(device_id,username,password_hash,state,created_at,sync_generation,synced_generation)
+		VALUES(?,'release-client',zeroblob(32),'active',CURRENT_TIMESTAMP,1,1)`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	handler := newRouterWithDependencies(db, nil, remoteconfig.NewStore(db), "admin-secret", nil, true, &acceptingBrokerLifecycle{})
+	request := func(method, path, body, bearer string, session *repository.CustomerSession) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if session != nil {
+			req.AddCookie(&http.Cookie{Name: "customer_session", Value: session.Token})
+			req.Header.Set("X-CSRF-Token", session.CSRFToken)
+			req.Header.Set("Origin", "https://dashboard.test")
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	adminPath := "/api/v1/admin/devices/release?device_id=" + deviceID
+	customerPath := "/api/v1/customer/devices/release?device_id=" + deviceID
+	if response := request(http.MethodPost, adminPath, "", "", nil); response.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous admin release: %d", response.Code)
+	}
+	if response := request(http.MethodPost, customerPath, "", "", otherSession); response.Code != http.StatusNotFound {
+		t.Fatalf("other customer release: %d %s", response.Code, response.Body)
+	}
+	if response := request(http.MethodPost, customerPath, "", "", nil); response.Code != http.StatusForbidden {
+		t.Fatalf("anonymous customer release: %d", response.Code)
+	}
+	if response := request(http.MethodPost, adminPath, "{}", "admin-secret", nil); response.Code != http.StatusBadRequest {
+		t.Fatalf("admin release with body: %d", response.Code)
+	}
+	if response := request(http.MethodPost, "/api/v1/admin/devices/release?device_id=missing", "", "admin-secret", nil); response.Code != http.StatusNotFound {
+		t.Fatalf("unknown admin release: %d", response.Code)
+	}
+	if err := store.RegisterDevice(ctx, "legacy-release"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)
+		VALUES('legacy-release',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if response := request(http.MethodPost, "/api/v1/admin/devices/release?device_id=legacy-release", "", "admin-secret", nil); response.Code != http.StatusConflict {
+		t.Fatalf("release without factory identity: %d %s", response.Code, response.Body)
+	}
+	if response := request(http.MethodPost, "/api/v1/customer/devices/release?device_id=legacy-release", "", "", otherSession); response.Code != http.StatusConflict {
+		t.Fatalf("owner release without factory identity: %d %s", response.Code, response.Body)
+	}
+	unownedID, err := store.RegisterFactoryDevice(ctx, "http-unowned-release", elliptic.Marshal(elliptic.P256(), key.X, key.Y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unownedPath := "/api/v1/admin/devices/release?device_id=" + unownedID
+	if response := request(http.MethodPost, unownedPath, "", "admin-secret", nil); response.Code != http.StatusConflict {
+		t.Fatalf("release without active credential: %d %s", response.Code, response.Body)
+	}
+	_, unownedToken, err := store.IssueDeviceToken(ctx, unownedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := request(http.MethodPost, "/api/v1/customer/devices/release?device_id="+unownedID, "", "", otherSession); response.Code != http.StatusNotFound {
+		t.Fatalf("customer release of unowned device: %d", response.Code)
+	}
+	unownedResponse := request(http.MethodPost, unownedPath, "", "admin-secret", nil)
+	var unownedRelease struct {
+		ID string `json:"release_id"`
+	}
+	if unownedResponse.Code != http.StatusAccepted || json.Unmarshal(unownedResponse.Body.Bytes(), &unownedRelease) != nil || unownedRelease.ID == "" {
+		t.Fatalf("unowned admin release: %d %s", unownedResponse.Code, unownedResponse.Body)
+	}
+	unownedConfig := request(http.MethodGet, "/api/v1/devices/config", "", unownedToken, nil)
+	if unownedConfig.Code != http.StatusOK || unownedConfig.Body.String() != "{\"releaseCredentials\":\""+unownedRelease.ID+"\"}\n" {
+		t.Fatalf("unowned release config: %d %s", unownedConfig.Code, unownedConfig.Body)
+	}
+	t.Setenv("DEVICE_RELEASE_ENABLED", "false")
+	if response := request(http.MethodPost, adminPath, "", "admin-secret", nil); response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled admin release: %d", response.Code)
+	}
+	t.Setenv("DEVICE_RELEASE_ENABLED", "true")
+	response := request(http.MethodPost, adminPath, "", "admin-secret", nil)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("admin release: %d %s", response.Code, response.Body)
+	}
+	var release struct {
+		ID    string `json:"release_id"`
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &release); err != nil || release.ID == "" || release.State != "pending" {
+		t.Fatalf("release response: %+v, %v", release, err)
+	}
+	response = request(http.MethodPost, customerPath, "", "", ownerSession)
+	var ownerRelease struct {
+		ID string `json:"release_id"`
+	}
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &ownerRelease) != nil || ownerRelease.ID != release.ID {
+		t.Fatalf("owner release retry: %d %s", response.Code, response.Body)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, token); err != nil {
+		t.Fatalf("pending release revoked credential: %v", err)
+	}
+	devices, err := store.ListOwnedDevices(ctx, owner.ID)
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("pending release removed ownership: %+v %v", devices, err)
+	}
+	response = request(http.MethodGet, "/api/v1/devices/config", "", token, nil)
+	if response.Code != http.StatusOK || response.Body.String() != "{\"releaseCredentials\":\""+release.ID+"\"}\n" {
+		t.Fatalf("release config: %d %s", response.Code, response.Body)
+	}
+	challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("release-v1\n" + factoryID + "\n" + release.ID + "\n" + challenge + "\n" + nonce))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := make([]byte, 64)
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	body, err := json.Marshal(map[string]string{
+		"factory_id": factoryID, "release_id": release.ID, "challenge_id": challenge,
+		"nonce": nonce, "signature": base64.RawURLEncoding.EncodeToString(signature),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response = request(http.MethodPost, "/api/v1/enrollment/release/ack", string(body), "", nil)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("release acknowledgment: %d %s", response.Code, response.Body)
+	}
+	if _, err := store.AuthenticateDeviceToken(ctx, token); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("released credential: %v", err)
+	}
+	devices, err = store.ListOwnedDevices(ctx, owner.ID)
+	if err != nil || len(devices) != 0 {
+		t.Fatalf("ownership after release: %+v %v", devices, err)
+	}
+	var state string
+	var generation, synced int
+	if err := db.QueryRowContext(ctx, `SELECT state,sync_generation,synced_generation FROM broker_credentials WHERE username='release-client'`).
+		Scan(&state, &generation, &synced); err != nil || state != "revoked" || generation <= synced {
+		t.Fatalf("broker revocation: %s %d %d %v", state, generation, synced, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE broker_credentials SET synced_generation=sync_generation WHERE username='release-client'`); err != nil {
+		t.Fatal(err)
+	}
+	challenge, nonce, err = store.CreateEnrollmentChallenge(ctx, factoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	digest = sha256.Sum256([]byte("enrollment-v2\n" + factoryID + "\n" + challenge + "\n" + nonce + "\nenroll\n2\n" + verifier))
+	r, s, err = ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	enrollment, err := store.StartEnrollment(ctx, factoryID, challenge, nonce, "enroll", "2", verifier, signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimEnrollment(ctx, enrollment.Code, other.ID, false); err != nil {
+		t.Fatalf("new owner claim after release: %v", err)
+	}
+	_, delivery, err := store.PollEnrollment(ctx, enrollment.EnrollmentID, verifier)
+	if err != nil || delivery == nil {
+		t.Fatalf("new enrollment delivery: %v", err)
+	}
+	if _, err := store.AcknowledgeEnrollment(ctx, enrollment.EnrollmentID, verifier, delivery.API.Token); err != nil {
+		t.Fatal(err)
+	}
+	if response := request(http.MethodPost, customerPath, "", "", ownerSession); response.Code != http.StatusNotFound {
+		t.Fatalf("former owner release: %d", response.Code)
+	}
+	response = request(http.MethodPost, customerPath, "", "", otherSession)
+	var newRelease struct {
+		ID string `json:"release_id"`
+	}
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &newRelease) != nil || newRelease.ID == "" || newRelease.ID == release.ID {
+		t.Fatalf("new owner release: %d %s", response.Code, response.Body)
+	}
+	response = request(http.MethodPost, adminPath, "", "admin-secret", nil)
+	var adminRetry struct {
+		ID string `json:"release_id"`
+	}
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &adminRetry) != nil || adminRetry.ID != newRelease.ID {
+		t.Fatalf("admin retry after owner release: %d %s", response.Code, response.Body)
+	}
+}
+
 func (b *acceptingBrokerLifecycle) WaitForEnrollment(_ context.Context, _, state string) error {
 	if state == "pending" && b.failPending {
 		return errors.New("simulated broker outage")

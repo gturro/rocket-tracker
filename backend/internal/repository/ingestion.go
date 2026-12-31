@@ -100,13 +100,13 @@ func (s *Store) SaveProviderLaunches(ctx context.Context, providerID int64, laun
 			return nil, fmt.Errorf("find rocket: %w", err)
 		}
 		result, err := tx.ExecContext(ctx, `
-			INSERT INTO launches (id, name, mission_name, rocket_id, status, location, net, window_start, window_end, updated_at)
-			SELECT ?, ?, ?, ?, id, ?, ?, ?, ?, ? FROM launch_statuses WHERE name = ?
+			INSERT INTO launches (id, name, mission_name, rocket_id, vehicle_name, status, location, net, window_start, window_end, updated_at)
+			SELECT ?, ?, ?, ?, ?, id, ?, ?, ?, ?, ? FROM launch_statuses WHERE name = ?
 			ON CONFLICT(id) DO UPDATE SET name=excluded.name, mission_name=excluded.mission_name,
-				rocket_id=excluded.rocket_id, status=excluded.status, location=excluded.location,
+				rocket_id=excluded.rocket_id, vehicle_name=excluded.vehicle_name, status=excluded.status, location=excluded.location,
 				net=excluded.net, window_start=excluded.window_start, window_end=excluded.window_end,
 				updated_at=excluded.updated_at`,
-			l.ID, l.Name, l.Mission, rocketID, l.Location, l.Net, l.WindowStart, l.WindowEnd,
+			l.ID, l.Name, l.Mission, rocketID, l.Vehicle, l.Location, l.Net, l.WindowStart, l.WindowEnd,
 			stamp, l.Status)
 		if err != nil {
 			return nil, fmt.Errorf("save launch %s: %w", l.ID, err)

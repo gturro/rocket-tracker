@@ -72,11 +72,13 @@ type OwnedDevice struct {
 }
 
 type Device struct {
-	ID                      string  `json:"id"`
-	DisplayName             *string `json:"display_name"`
-	LastHeartbeatReceivedAt *string `json:"last_heartbeat_received_at"`
-	CreatedAt               string  `json:"created_at"`
-	UpdatedAt               string  `json:"updated_at"`
+	ID                      string          `json:"id"`
+	DisplayName             *string         `json:"display_name"`
+	LastHeartbeatReceivedAt *string         `json:"last_heartbeat_received_at"`
+	CreatedAt               string          `json:"created_at"`
+	UpdatedAt               string          `json:"updated_at"`
+	Configuration           json.RawMessage `json:"configuration"`
+	ConfigurationStatus     *string         `json:"configuration_status"`
 }
 
 type Invitation struct {
@@ -261,6 +263,13 @@ func (s *Store) StartEnrollment(ctx context.Context, factoryID, challengeID, non
 	if err := tx.QueryRowContext(ctx, `SELECT stable_device_id FROM factory_devices WHERE factory_id=?`, factoryID).Scan(&stableDeviceID); err != nil {
 		return nil, notFound(err)
 	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableDeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
+	}
 	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableDeviceID)
 	if err != nil {
 		return nil, err
@@ -429,6 +438,13 @@ func (s *Store) ClaimEnrollment(ctx context.Context, code, userID string, _ bool
 	if owned {
 		return nil, ErrConflict
 	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
+	}
 	pendingRevocation, err := s.HasUnconfirmedBrokerRevocations(ctx, tx, stableID)
 	if err != nil {
 		return nil, err
@@ -585,10 +601,10 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 		return nil, err
 	}
 	defer tx.Rollback()
-	var state, expires string
+	var state, expires, stableID string
 	var credentialID sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT state,expires_at,credential_id FROM enrollments WHERE id=? AND verifier_hash=?`, enrollmentID, verifierHash[:]).
-		Scan(&state, &expires, &credentialID)
+	err = tx.QueryRowContext(ctx, `SELECT state,expires_at,credential_id,stable_device_id FROM enrollments WHERE id=? AND verifier_hash=?`, enrollmentID, verifierHash[:]).
+		Scan(&state, &expires, &credentialID, &stableID)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -615,6 +631,13 @@ func (s *Store) AcknowledgeEnrollment(ctx context.Context, enrollmentID, verifie
 	}
 	if !expiry.After(time.Now()) {
 		return nil, ErrEnrollmentExpired
+	}
+	pendingRelease, err := pendingDeviceReleaseTx(ctx, tx, stableID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingRelease {
+		return nil, ErrConflict
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `INSERT INTO device_ownership(device_id,owner_user_id,claimed_at,updated_at)
@@ -1065,11 +1088,12 @@ func (s *Store) AcceptInvitation(ctx context.Context, invitationID, secret, emai
 }
 
 func (s *Store) ListOwnedDevices(ctx context.Context, userID string) ([]OwnedDevice, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.display_name,d.last_heartbeat_received_at,d.created_at,d.updated_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.display_name,d.last_heartbeat_received_at,d.created_at,d.updated_at,c.configuration,
 		COALESCE((SELECT e.state FROM enrollments e
 			WHERE e.stable_device_id=d.id AND e.owner_user_id=o.owner_user_id
 			ORDER BY e.created_at DESC LIMIT 1),'active')
 		FROM devices d JOIN device_ownership o ON o.device_id=d.id
+		LEFT JOIN device_saved_configurations c ON c.device_id=d.id
 		WHERE o.owner_user_id=? ORDER BY d.id`, userID)
 	if err != nil {
 		return nil, err
@@ -1078,9 +1102,14 @@ func (s *Store) ListOwnedDevices(ctx context.Context, userID string) ([]OwnedDev
 	devices := make([]OwnedDevice, 0)
 	for rows.Next() {
 		var device OwnedDevice
-		var displayName, heartbeat sql.NullString
-		if err := rows.Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt, &device.EnrollmentState); err != nil {
+		var displayName, heartbeat, configuration sql.NullString
+		if err := rows.Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt, &configuration, &device.EnrollmentState); err != nil {
 			return nil, err
+		}
+		if configuration.Valid {
+			device.Configuration = json.RawMessage(configuration.String)
+			status := "assumed"
+			device.ConfigurationStatus = &status
 		}
 		if displayName.Valid {
 			device.DisplayName = &displayName.String

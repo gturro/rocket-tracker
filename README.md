@@ -58,7 +58,20 @@ provider credentials.
 - `POST /api/v1/devices/heartbeat` — own device token required; returns
   `204` with no action or `200 {"config":true}` when an action is pending
 - `GET /api/v1/devices/config` — own device token required; returns one pending
-  `{"brightness":N}` or `{"resetNvs":true}` payload, then consumes it
+  configuration action, then consumes it. Supported payloads include
+  `{"brightness":N}` (`N` from 0 through 255),
+  `{"timezone":{"name":"America/Los_Angeles","posixRule":"PST8PDT,M3.2.0,M11.1.0"}}`,
+  `{"timeFormat":"12-hour"}` or `{"timeFormat":"24-hour"}`,
+  `{"dateFormat":"DD/MM"}`, `{"dateFormat":"MM/DD"}`, or
+  `{"dateFormat":"YYYY-MM-DD"}`,
+  `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":32}}`,
+  `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`.
+  Only one action is returned per response. Different settings remain queued
+  together; a later change to the same setting replaces its pending value.
+- `GET /api/v1/devices/initial-config` — own device token required; returns
+  the initial template for a newly registered device, or `204` for devices
+  registered before this feature. This endpoint is repeatable and does not
+  consume a queued action.
 - `POST /api/v1/devices/{device_id}/heartbeat` — legacy compatibility route;
   the bearer token must match the path device
 - `POST /api/v1/testlaunch/time` — device bearer token required; send
@@ -66,12 +79,42 @@ provider credentials.
   for testing. The override is shared by devices in the API process, is
   discarded on restart, and does not change the stored schedule.
 - `PUT /api/v1/admin/devices/{device_id}/config` — `Bearer <ADMIN_API_TOKEN>`
-  admin authorization; accepts exactly `{"brightness":N}` or
-  `{"resetNvs":true}`
+  admin authorization; accepts exactly one supported configuration action
 - `PUT /api/v1/admin/devices/{device_id}/brightness` — admin authorization;
   accepts `{"brightness":N}` with `N` from 0 through 255
-- `POST /api/v1/admin/devices/{device_id}/reset-nvs` — admin authorization;
-  queues `{"resetNvs":true}`
+- `PUT /api/v1/customer/devices/config?device_id=...` — customer session,
+  exact dashboard Origin, and CSRF token required; queues one supported
+  firmware configuration action for an owned device.
+- `GET /api/v1/customer/devices/initial-config?device_id=...` — returns the
+  initial template for an owned device. Administrators can use
+  `GET /api/v1/admin/devices/initial-config?device_id=...`.
+
+The customer and admin device lists include `configuration` and
+`configuration_status` for each device. The configuration combines initial
+defaults with the last successfully queued value of each setting and persists
+after delivery. Its status is `assumed`, not confirmation that the device
+applied the values. Older devices can have `null` or partial configurations;
+unknown settings are omitted. Wi-Fi passwords are never returned, and the
+saved Wi-Fi SSID is removed when a device is released.
+
+Initial templates use the firmware defaults for brightness, timezone, time and
+date formats, and night brightness. Their `status` is `assumed`: the API has
+not verified that the device fetched or applied the template, and subsequent
+queued changes do not update it. Existing devices are not backfilled. After
+enrollment acknowledgment, compatible firmware must fetch and apply the
+template itself; the existing firmware and dashboard need separate updates.
+The template's field names follow the API configuration action schema, not
+necessarily the representation used internally by firmware. In particular,
+the current firmware uses `timezone.posix`, `12h`/`24h`, and `nightMode`;
+integration must map `posixRule`, `12-hour`/`24-hour`, and
+`nightBrightness` accordingly.
+
+Timezone names must resolve as IANA zones; the POSIX rule is passed to the
+device and must be non-empty ASCII without whitespace. Night schedule times
+are local `HH:MM`, must differ, and may cross midnight. Wi-Fi SSIDs are 1–32
+bytes; passwords are at most 64 bytes (empty for an open network). The device
+retains its existing Wi-Fi credentials unless it successfully connects using
+the new network credentials.
 
 Set `ADMIN_API_TOKEN` to enable administrative configuration endpoints.
 Other device API operations are denied. MQTT credentials and ACLs are separate
@@ -133,8 +176,13 @@ Active enrollments and ownership are not affected.
 Release requires compatible firmware and is disabled by default; set
 `DEVICE_RELEASE_ENABLED=true` only after deploying firmware implementing this
 protocol. The owner calls `POST /api/v1/customer/devices/release?device_id=...`
-with the normal customer mutation protections. The API returns a `release_id`
-and retains ownership and credentials while the device is offline. Heartbeats
+with the normal customer mutation protections, or an administrator calls
+`POST /api/v1/admin/devices/release?device_id=...` with an admin bearer token.
+Both require an empty body, an unrevoked factory identity and an active device
+credential. Administrators may also release unowned devices; pending enrollments
+can be cancelled separately. New enrollment and claims are blocked while a
+release is pending. The API returns a `release_id` and retains
+ownership and credentials while the device is offline. Heartbeats
 indicate pending configuration and `/api/v1/devices/config` repeatedly returns
 `{"releaseCredentials":"<release_id>"}` until release is acknowledged.
 The device must persist the release ID, erase its API and MQTT credentials
@@ -175,15 +223,9 @@ deletion, and credential management remain backend-only:
 - `DELETE /api/v1/admin/credentials?device_id=...&credential_id=...` and
   `POST /api/v1/admin/credentials/revoke-all?device_id=...` — revoke active
   credentials.
-- `PUT /api/v1/admin/devices/brightness?device_id=...` and
-  `POST /api/v1/admin/devices/reset-nvs?device_id=...` — queue actions using
-  query-based IDs so Unicode and URL-special characters cannot change the
+- `PUT /api/v1/admin/devices/brightness?device_id=...` — queue brightness using
+  a query-based ID so Unicode and URL-special characters cannot change the
   target device.
-
-Factory reset removes runtime credentials and Wi-Fi while retaining the factory
-identity; it does not release ownership. Complete the release protocol before
-resetting a device that must be transferred. The customer reset route is
-disabled until enrollment readiness is enabled.
 
 Device IDs retain the registration constraints: 1–96 UTF-8 bytes, no leading
 or trailing whitespace, and no control characters. Duplicate registration

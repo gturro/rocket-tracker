@@ -111,17 +111,36 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 		Devices []struct {
 			ID              string `json:"id"`
 			EnrollmentState string `json:"enrollment_state"`
+			Configuration   struct {
+				Brightness int `json:"brightness"`
+			} `json:"configuration"`
+			ConfigurationStatus string `json:"configuration_status"`
 		} `json:"devices"`
 		PollInterval int `json:"poll_interval_seconds"`
 	}
 	if err := json.Unmarshal(listed.Body.Bytes(), &devices); err != nil {
 		t.Fatal(err)
 	}
-	if len(devices.Devices) != 1 || devices.Devices[0].ID != "owned-device" || devices.PollInterval != 5 {
+	if len(devices.Devices) != 1 || devices.Devices[0].ID != "owned-device" || devices.PollInterval != 5 ||
+		devices.Devices[0].Configuration.Brightness != 128 || devices.Devices[0].ConfigurationStatus != "assumed" {
 		t.Fatalf("customer saw non-owned device or invalid polling data: %+v", devices)
 	}
 
 	query := url.Values{"device_id": {"owned-device"}}.Encode()
+	initial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", ownerSession.Token, "", "")
+	if initial.Code != http.StatusOK || initial.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(initial.Body.String(), `"status":"assumed"`) ||
+		!strings.Contains(initial.Body.String(), `"brightness":128`) {
+		t.Fatalf("owned initial configuration: status=%d body=%s", initial.Code, initial.Body)
+	}
+	otherInitial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?device_id=another-device", "", ownerSession.Token, "", "")
+	if otherInitial.Code != http.StatusNotFound {
+		t.Fatalf("cross-owner initial configuration: status=%d body=%s", otherInitial.Code, otherInitial.Body)
+	}
+	anonymousInitial := request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", "", "", "")
+	if anonymousInitial.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous initial configuration: status=%d", anonymousInitial.Code)
+	}
 	renamed := request(http.MethodPatch, "/api/v1/customer/devices?"+query, `{"display_name":"Desk"}`,
 		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
 	if renamed.Code != http.StatusOK || !strings.Contains(renamed.Body.String(), `"display_name":"Desk"`) {
@@ -131,6 +150,43 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
 	if queued.Code != http.StatusNoContent || !actions.Pending("owned-device") {
 		t.Fatalf("owner action: status=%d pending=%v body=%s", queued.Code, actions.Pending("owned-device"), queued.Body)
+	}
+	wifiConfig := `{"wifi":{"ssid":"Rocket WiFi","password":"new-password"}}`
+	queuedConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, wifiConfig,
+		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
+	if queuedConfig.Code != http.StatusNoContent || !actions.Pending("owned-device") {
+		t.Fatalf("owner config action: status=%d pending=%v body=%s",
+			queuedConfig.Code, actions.Pending("owned-device"), queuedConfig.Body)
+	}
+	saved := request(http.MethodGet, "/api/v1/customer/devices", "", ownerSession.Token, "", "")
+	if saved.Code != http.StatusOK || !strings.Contains(saved.Body.String(), `"brightness":255`) ||
+		!strings.Contains(saved.Body.String(), `"ssid":"Rocket WiFi"`) || strings.Contains(saved.Body.String(), "new-password") ||
+		strings.Contains(saved.Body.String(), `"password"`) || !strings.Contains(saved.Body.String(), `"configuration_status":"assumed"`) {
+		t.Fatalf("saved configuration: status=%d body=%s", saved.Code, saved.Body)
+	}
+	initial = request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", ownerSession.Token, "", "")
+	if initial.Code != http.StatusOK || !strings.Contains(initial.Body.String(), `"brightness":128`) ||
+		strings.Contains(initial.Body.String(), `"wifi"`) {
+		t.Fatalf("initial template changed: status=%d body=%s", initial.Code, initial.Body)
+	}
+	consumedConfig, ok, err := actions.Consume(ctx, "owned-device")
+	if err != nil || !ok || string(consumedConfig) != `{"brightness":255}` || !actions.Pending("owned-device") {
+		t.Fatalf("owner brightness payload = %s, ok=%v, err=%v", consumedConfig, ok, err)
+	}
+	consumedConfig, ok, err = actions.Consume(ctx, "owned-device")
+	if err != nil || !ok || string(consumedConfig) != wifiConfig {
+		t.Fatalf("owner config payload = %s, ok=%v, err=%v", consumedConfig, ok, err)
+	}
+	refreshedDevices := request(http.MethodGet, "/api/v1/customer/devices", "", ownerSession.Token, "", "")
+	if !strings.Contains(refreshedDevices.Body.String(), `"brightness":255`) ||
+		!strings.Contains(refreshedDevices.Body.String(), `"ssid":"Rocket WiFi"`) {
+		t.Fatalf("saved settings lost after consumption: %s", refreshedDevices.Body)
+	}
+	resetThroughConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, `{"resetNvs":true}`,
+		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
+	if resetThroughConfig.Code != http.StatusBadRequest || actions.Pending("owned-device") {
+		t.Fatalf("prohibited action accepted: status=%d pending=%v body=%s",
+			resetThroughConfig.Code, actions.Pending("owned-device"), resetThroughConfig.Body)
 	}
 
 	otherQuery := url.Values{"device_id": {"another-device"}}.Encode()
@@ -180,8 +236,8 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 	}
 	reset := request(http.MethodPost, "/api/v1/customer/devices/reset-nvs?"+query, "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")
-	if reset.Code != http.StatusServiceUnavailable {
-		t.Fatalf("factory reset was allowed without re-enrollment support: status=%d body=%s", reset.Code, reset.Body)
+	if reset.Code != http.StatusNotFound {
+		t.Fatalf("removed endpoint: status=%d body=%s", reset.Code, reset.Body)
 	}
 	loggedOut := request(http.MethodPost, "/api/v1/customer/auth/sign-out", "", ownerSession.Token,
 		sessionResponse.CSRF, "https://dashboard.test")

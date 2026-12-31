@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 8,
+		"SELECT COUNT(*) FROM schema_migrations": 13,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -57,6 +57,130 @@ func TestSchemaAndSeed(t *testing.T) {
 	}
 }
 
+func TestProhibitedActionMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO devices(id,created_at,updated_at) VALUES
+			('prohibited','now','now'),('mixed','now','now'),('allowed','now','now'),('invalid','now','now');
+		INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at) VALUES
+			('prohibited','{"resetNvs":true}','now','now'),
+			('mixed','{"brightness":128,"resetNvs":null}','now','now'),
+			('allowed','{"brightness":128}','now','now'),
+			('invalid','not json','now','now');
+		DELETE FROM schema_migrations WHERE version='010_remove_prohibited_actions.sql';`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for device, want := range map[string]int{"prohibited": 0, "mixed": 0, "allowed": 1, "invalid": 1} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_device_actions WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
+			t.Errorf("%s action: got %d, want %d, error %v", device, count, want, err)
+		}
+	}
+}
+
+func TestInitialConfigurationMigrationDoesNotBackfillExistingDevices(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		DROP TRIGGER save_queued_device_configuration;
+		DROP TRIGGER save_updated_device_configuration;
+		DROP TABLE device_saved_configurations;
+		DROP TRIGGER initialize_device_configuration;
+		DROP TABLE device_initial_configurations;
+		DELETE FROM schema_migrations WHERE version IN ('011_device_initial_configuration.sql','012_saved_device_configuration.sql');
+		INSERT INTO devices(id,created_at,updated_at) VALUES('existing','now','now');`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO devices(id,created_at,updated_at) VALUES('new','now','now')`); err != nil {
+		t.Fatal(err)
+	}
+	for device, want := range map[string]int{"existing": 0, "new": 1} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_initial_configurations WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
+			t.Errorf("%s template: got %d, want %d, error %v", device, count, want, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM devices WHERE id='new'`); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_initial_configurations WHERE device_id='new'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("deleted device template: count=%d err=%v", count, err)
+	}
+}
+
+func TestSavedConfigurationMigrationPreservesPendingActions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO devices(id,created_at,updated_at) VALUES
+			('new','now','now'),('old','now','now'),('unknown','now','now');
+		DROP TRIGGER initialize_saved_device_configuration;
+		DROP TRIGGER save_queued_device_configuration;
+		DROP TRIGGER save_updated_device_configuration;
+		DROP TABLE device_saved_configurations;
+		DELETE FROM schema_migrations WHERE version='012_saved_device_configuration.sql';
+		DELETE FROM device_initial_configurations WHERE device_id IN ('old','unknown');
+		INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at) VALUES
+			('new','{"brightness":200}','now','now'),
+			('old','{"wifi":{"ssid":"Network","password":"secret"}}','now','now');`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var saved string
+	if err := db.QueryRowContext(ctx, `SELECT configuration FROM device_saved_configurations WHERE device_id='new'`).Scan(&saved); err != nil ||
+		!strings.Contains(saved, `"brightness":200`) || !strings.Contains(saved, `"dateFormat":"DD/MM"`) {
+		t.Fatalf("new device saved configuration: %s, %v", saved, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT configuration FROM device_saved_configurations WHERE device_id='old'`).Scan(&saved); err != nil ||
+		saved != `{"wifi":{"ssid":"Network"}}` {
+		t.Fatalf("old device saved configuration: %s, %v", saved, err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_saved_configurations WHERE device_id='unknown'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unknown settings were backfilled: count=%d err=%v", count, err)
+	}
+}
+
 func TestReleaseMigrationRemovesOnlyUnacknowledgedOwnership(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, ":memory:")
@@ -91,6 +215,50 @@ func TestReleaseMigrationRemovesOnlyUnacknowledgedOwnership(t *testing.T) {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_ownership WHERE device_id=?`, device).Scan(&count); err != nil || count != want {
 			t.Errorf("%s ownership: got %d, want %d, error %v", device, count, want, err)
 		}
+	}
+}
+
+func TestUnownedReleaseMigrationPreservesExistingReleases(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE device_releases;
+		CREATE TABLE device_releases (
+			id TEXT PRIMARY KEY NOT NULL,
+			device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+			owner_user_id TEXT NOT NULL REFERENCES users(id),
+			created_at TEXT NOT NULL,
+			completed_at TEXT
+		);
+		CREATE UNIQUE INDEX idx_pending_device_release ON device_releases(device_id) WHERE completed_at IS NULL;
+		INSERT INTO users(id,email,password_hash,role,created_at,updated_at)
+			VALUES('owner','migration@example.com','hash','customer','now','now');
+		INSERT INTO devices(id,created_at,updated_at) VALUES('owned','now','now'),('unowned','now','now');
+		INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+			VALUES('existing','owned','owner','now');`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrations.ReadFile("migrations/009_unowned_device_release.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	var owner string
+	if err := db.QueryRowContext(ctx, `SELECT owner_user_id FROM device_releases WHERE id='existing'`).Scan(&owner); err != nil || owner != "owner" {
+		t.Fatalf("existing release: owner=%q err=%v", owner, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		VALUES('new','unowned',NULL,'now')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO device_releases(id,device_id,owner_user_id,created_at)
+		VALUES('duplicate','unowned',NULL,'now')`); err == nil {
+		t.Fatal("duplicate pending release was accepted")
 	}
 }
 
@@ -238,6 +406,10 @@ func TestExistingBaselineUpgradesForUnmatchedVehicles(t *testing.T) {
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM launches WHERE id = 'preserved'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("preserved launches = %d, want 1: %v", count, err)
+	}
+	var vehicle sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT vehicle_name FROM launches WHERE id = 'preserved'`).Scan(&vehicle); err != nil || vehicle.Valid {
+		t.Fatalf("legacy vehicle name = %v, want NULL: %v", vehicle, err)
 	}
 }
 
