@@ -161,6 +161,13 @@ func TestSnapshotMatchesRocketAlias(t *testing.T) {
 	if name != "Long March" || rocketType != "RT-001" {
 		t.Fatalf("matched rocket = %q (%s), want Long March (RT-001)", name, rocketType)
 	}
+	launch, err := s.store.GetLaunch(context.Background(), "launch-alias")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launch.Rocket == nil || launch.Rocket.Name != "Long March 4B" {
+		t.Fatalf("launch rocket = %+v, want provider vehicle Long March 4B", launch.Rocket)
+	}
 
 	var changZhengID, longMarchID int64
 	if err := db.QueryRow(`SELECT rocket_id FROM rocket_aliases WHERE provider_id = ? AND alias = ?`,

@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 11,
+		"SELECT COUNT(*) FROM schema_migrations": 12,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -358,6 +358,10 @@ func TestExistingBaselineUpgradesForUnmatchedVehicles(t *testing.T) {
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM launches WHERE id = 'preserved'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("preserved launches = %d, want 1: %v", count, err)
+	}
+	var vehicle sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT vehicle_name FROM launches WHERE id = 'preserved'`).Scan(&vehicle); err != nil || vehicle.Valid {
+		t.Fatalf("legacy vehicle name = %v, want NULL: %v", vehicle, err)
 	}
 }
 

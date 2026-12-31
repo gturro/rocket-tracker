@@ -254,7 +254,10 @@ SQLite stores provider launch IDs directly as text, rocket mappings, current
 launch status, event outcomes and the latest provider sync result. Ingestion
 applies complete schedule snapshots and status transitions transactionally.
 Provider vehicle names are resolved through provider-scoped rocket aliases to
-canonical rocket records, which supply the rocket type for each launch.
+canonical rocket records, which supply the rocket type for each launch. Each
+ingested launch also retains the provider's vehicle name for display. Existing
+launches without a retained name show the family name until their next
+successful provider sync; a past variant cannot be recovered from the family.
 The seed has one rocket record per broad family and type, including combinations
 without aliases. Provider aliases preserve their existing type assignments;
 variants with different types resolve to different records, even within the

@@ -11,7 +11,7 @@ import (
 const launchSelect = `
 	SELECT l.id, l.name, l.mission_name, ls.name, l.location, l.net, l.window_start, l.window_end,
        l.created_at, l.updated_at,
-       r.id, r.name, rt.id, rt.name, rt.priority, rt.characteristics, rt.trajectory, rt.events
+       r.id, COALESCE(l.vehicle_name, r.name), rt.id, rt.name, rt.priority, rt.characteristics, rt.trajectory, rt.events
 FROM launches l
 JOIN launch_statuses ls ON ls.id = l.status
 LEFT JOIN rockets r ON r.id = l.rocket_id

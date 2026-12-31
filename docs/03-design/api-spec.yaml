@@ -68,7 +68,9 @@ paths:
                 required: [id, rocket, mission, net, location, simulated, events, trajectory]
                 properties:
                   id: {type: string}
-                  rocket: {type: string}
+                  rocket:
+                    type: string
+                    description: Provider vehicle name; falls back to the family name for launches not yet resynchronized.
                   mission: {type: string}
                   net: {type: string}
                   location: {type: string}

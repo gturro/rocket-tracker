@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -53,6 +54,72 @@ func TestLaunchShowsCanonicalFamilyAndType(t *testing.T) {
 	}
 	if launch.Rocket.Name != "Long March" || launch.RocketType.ID != "RT-001" {
 		t.Fatalf("launch rocket = %q (%s), want Long March (RT-001)", launch.Rocket.Name, launch.RocketType.ID)
+	}
+}
+
+func TestLaunchShowsProviderVehicleName(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	provider, err := store.IngestionProvider(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	net := "2099-01-01T00:00:00Z"
+	launches := []repository.ProviderLaunch{
+		{ID: "one", Name: "First", Vehicle: "Falcon 9", Status: "SCHEDULED", Net: &net},
+		{ID: "two", Name: "Second", Vehicle: "Falcon 9 FT5", Status: "SCHEDULED", Net: &net},
+	}
+	if unmatched, err := store.SaveProviderLaunches(ctx, provider.ID, launches, time.Now()); err != nil || len(unmatched) != 0 {
+		t.Fatalf("save launches: unmatched %v, error %v", unmatched, err)
+	}
+	list, err := store.ListLaunches(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Rocket.Name != "Falcon 9" || list[1].Rocket.Name != "Falcon 9 FT5" ||
+		list[0].Rocket.ID != list[1].Rocket.ID {
+		t.Fatalf("launches did not retain distinct vehicle names for the same rocket: %+v", list)
+	}
+
+	launches[0].Vehicle = "Falcon Heavy reusable"
+	if _, err := store.SaveProviderLaunches(ctx, provider.ID, launches, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a := &api{store: store}
+	r := chi.NewRouter()
+	r.Get("/api/v1/launches/next/compact", a.nextCompactLaunch)
+	r.Get("/api/v1/launches/{id}", a.getLaunch)
+	w := get(t, r, "GET", "/api/v1/launches/one")
+	var full struct {
+		Rocket struct {
+			Name       string `json:"name"`
+			RocketType string `json:"rocket_type"`
+		} `json:"rocket"`
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("get launch: %d (%s)", w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &full); err != nil {
+		t.Fatal(err)
+	}
+	if full.Rocket.Name != "Falcon Heavy reusable" || full.Rocket.RocketType != "RT-010" {
+		t.Fatalf("updated rocket = %+v", full.Rocket)
+	}
+	w = get(t, r, "GET", "/api/v1/launches/next/compact")
+	var compact compactLaunchResponse
+	if w.Code != http.StatusOK {
+		t.Fatalf("get compact launch: %d (%s)", w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &compact); err != nil {
+		t.Fatal(err)
+	}
+	if compact.Rocket != "Falcon Heavy reusable" {
+		t.Fatalf("compact rocket = %q", compact.Rocket)
 	}
 }
 
