@@ -604,7 +604,9 @@ paths:
       operationId: consumeAuthenticatedDeviceConfig
       summary: Retrieve a pending remote configuration action
       description: |
-        A configuration action is consumed on delivery. A release takes
+        A configuration action is consumed on delivery. Different settings
+        can be pending together; a newer value replaces the pending value for
+        the same setting. A release takes
         priority and is returned repeatedly until device acknowledgment.
         Responses use Cache-Control: no-store because Wi-Fi updates may contain
         credentials. The device is responsible for retaining old Wi-Fi
@@ -901,7 +903,19 @@ paths:
       security:
         - customerCookie: []
       responses:
-        "200": {description: Stable device IDs owned by the account.}
+        "200":
+          description: Owned devices with assumed saved configurations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices, poll_interval_seconds]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CustomerDevice"
+                  poll_interval_seconds: {type: integer}
         "401": {description: Missing or expired customer session.}
     patch:
       tags: [Devices]
@@ -1212,10 +1226,31 @@ components:
                   type: string
                   maxLength: 64
                   description: Network password, limited to 64 UTF-8 bytes; empty is allowed for open networks and NUL is rejected.
+    SavedDeviceConfiguration:
+      type: object
+      description: Last requested settings, not confirmed device state; fields may be absent.
+      additionalProperties: false
+      properties:
+        brightness:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/brightness"
+        timezone:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/timezone"
+        timeFormat:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/timeFormat"
+        dateFormat:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/dateFormat"
+        nightBrightness:
+          $ref: "#/components/schemas/InitialDeviceConfiguration/properties/configuration/properties/nightBrightness"
+        wifi:
+          type: object
+          additionalProperties: false
+          required: [ssid]
+          properties:
+            ssid: {type: string}
     AdminDevice:
       type: object
       additionalProperties: false
-      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at]
+      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at, configuration, configuration_status]
       properties:
         id:
           type: string
@@ -1233,6 +1268,28 @@ components:
           $ref: "#/components/schemas/UtcTimestamp"
         updated_at:
           $ref: "#/components/schemas/UtcTimestamp"
+        configuration:
+          oneOf:
+            - $ref: "#/components/schemas/SavedDeviceConfiguration"
+            - type: "null"
+        configuration_status:
+          oneOf:
+            - type: string
+              const: assumed
+            - type: "null"
+    CustomerDevice:
+      type: object
+      additionalProperties: false
+      required: [id, display_name, last_heartbeat_received_at, created_at, updated_at, configuration, configuration_status, enrollment_state]
+      properties:
+        id: {$ref: "#/components/schemas/AdminDevice/properties/id"}
+        display_name: {$ref: "#/components/schemas/AdminDevice/properties/display_name"}
+        last_heartbeat_received_at: {$ref: "#/components/schemas/AdminDevice/properties/last_heartbeat_received_at"}
+        created_at: {$ref: "#/components/schemas/AdminDevice/properties/created_at"}
+        updated_at: {$ref: "#/components/schemas/AdminDevice/properties/updated_at"}
+        configuration: {$ref: "#/components/schemas/AdminDevice/properties/configuration"}
+        configuration_status: {$ref: "#/components/schemas/AdminDevice/properties/configuration_status"}
+        enrollment_state: {type: string}
     AdminCredential:
       type: object
       additionalProperties: false

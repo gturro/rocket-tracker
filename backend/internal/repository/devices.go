@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -29,7 +30,8 @@ func (s *Store) RecordHeartbeat(ctx context.Context, id string, now time.Time) e
 
 func (s *Store) ListDevices(ctx context.Context) ([]domain.Device, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, display_name, last_heartbeat_received_at, created_at, updated_at FROM devices ORDER BY id`)
+		`SELECT d.id, d.display_name, d.last_heartbeat_received_at, d.created_at, d.updated_at, c.configuration
+		 FROM devices d LEFT JOIN device_saved_configurations c ON c.device_id=d.id ORDER BY d.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -37,9 +39,14 @@ func (s *Store) ListDevices(ctx context.Context) ([]domain.Device, error) {
 	devices := []domain.Device{}
 	for rows.Next() {
 		var d domain.Device
-		var displayName, heartbeat sql.NullString
-		if err := rows.Scan(&d.ID, &displayName, &heartbeat, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		var displayName, heartbeat, configuration sql.NullString
+		if err := rows.Scan(&d.ID, &displayName, &heartbeat, &d.CreatedAt, &d.UpdatedAt, &configuration); err != nil {
 			return nil, err
+		}
+		if configuration.Valid {
+			d.Configuration = json.RawMessage(configuration.String)
+			status := "assumed"
+			d.ConfigurationStatus = &status
 		}
 		if displayName.Valid {
 			d.DisplayName = &displayName.String
@@ -78,13 +85,18 @@ func (s *Store) UpdateDeviceName(ctx context.Context, id string, displayName *st
 
 func (s *Store) GetDevice(ctx context.Context, id string) (domain.Device, error) {
 	var device domain.Device
-	var displayName, heartbeat sql.NullString
+	var displayName, heartbeat, configuration sql.NullString
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, display_name, last_heartbeat_received_at, created_at, updated_at
-		FROM devices WHERE id = ?`, id).
-		Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt)
+		SELECT d.id, d.display_name, d.last_heartbeat_received_at, d.created_at, d.updated_at, c.configuration
+		FROM devices d LEFT JOIN device_saved_configurations c ON c.device_id=d.id WHERE d.id = ?`, id).
+		Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt, &configuration)
 	if err != nil {
 		return domain.Device{}, notFound(err)
+	}
+	if configuration.Valid {
+		device.Configuration = json.RawMessage(configuration.String)
+		status := "assumed"
+		device.ConfigurationStatus = &status
 	}
 	if displayName.Valid {
 		device.DisplayName = &displayName.String

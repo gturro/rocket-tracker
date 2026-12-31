@@ -69,16 +69,17 @@ are operational concerns and are not part of this conceptual model.
 
 ### Pending remote device actions
 
-A pending remote action is a one-row-per-device queue entry containing exactly
-one supported action: daytime `brightness` (0–255), `timezone` (IANA name and
+A pending remote action is a one-row-per-device queue entry containing one or
+more distinct supported actions: daytime `brightness` (0–255), `timezone` (IANA name and
 POSIX rule), `timeFormat` (`12-hour` or `24-hour`), `dateFormat` (`DD/MM`,
 `MM/DD`, or `YYYY-MM-DD`), `nightBrightness` (enabled flag, distinct local
 `HH:MM` start/end times, and brightness 0–255), or `wifi` (SSID and password).
 The SQLite row is durable state and is rehydrated into a
 process-local in-memory cache at API startup. The heartbeat lookup checks only
-that cache. The config endpoint consumes the payload and removes both its cache
-entry and SQLite row. Replacing an action for a device replaces its existing
-pending payload. Wi-Fi passwords are part of the persisted action payload, so
+that cache. The config endpoint consumes and returns one action at a time; the
+cache entry and SQLite row remain until all actions have been consumed. Queuing
+the same setting again replaces its pending value without dropping other settings.
+Wi-Fi passwords are part of the persisted action payload, so
 database files and backups must be access-controlled; this queue does not
 encrypt payloads at rest.
 
@@ -86,6 +87,10 @@ New device registrations also create a durable initial configuration template.
 It is a separate, repeatable read and is not a pending action. The template is
 an assumption, not a report of current or successfully applied settings; it is
 not updated when actions are queued. Existing devices are not backfilled.
+Separately, a saved configuration combines the template (when available) and
+the last queued value of each setting. Device lists return this partial or
+complete snapshot as `assumed`, not confirmed device state. Wi-Fi passwords are
+excluded, and the saved SSID is removed on device release.
 
 ### Rocket configuration and planned event sequence
 

@@ -72,11 +72,13 @@ type OwnedDevice struct {
 }
 
 type Device struct {
-	ID                      string  `json:"id"`
-	DisplayName             *string `json:"display_name"`
-	LastHeartbeatReceivedAt *string `json:"last_heartbeat_received_at"`
-	CreatedAt               string  `json:"created_at"`
-	UpdatedAt               string  `json:"updated_at"`
+	ID                      string          `json:"id"`
+	DisplayName             *string         `json:"display_name"`
+	LastHeartbeatReceivedAt *string         `json:"last_heartbeat_received_at"`
+	CreatedAt               string          `json:"created_at"`
+	UpdatedAt               string          `json:"updated_at"`
+	Configuration           json.RawMessage `json:"configuration"`
+	ConfigurationStatus     *string         `json:"configuration_status"`
 }
 
 type Invitation struct {
@@ -1086,11 +1088,12 @@ func (s *Store) AcceptInvitation(ctx context.Context, invitationID, secret, emai
 }
 
 func (s *Store) ListOwnedDevices(ctx context.Context, userID string) ([]OwnedDevice, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.display_name,d.last_heartbeat_received_at,d.created_at,d.updated_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.display_name,d.last_heartbeat_received_at,d.created_at,d.updated_at,c.configuration,
 		COALESCE((SELECT e.state FROM enrollments e
 			WHERE e.stable_device_id=d.id AND e.owner_user_id=o.owner_user_id
 			ORDER BY e.created_at DESC LIMIT 1),'active')
 		FROM devices d JOIN device_ownership o ON o.device_id=d.id
+		LEFT JOIN device_saved_configurations c ON c.device_id=d.id
 		WHERE o.owner_user_id=? ORDER BY d.id`, userID)
 	if err != nil {
 		return nil, err
@@ -1099,9 +1102,14 @@ func (s *Store) ListOwnedDevices(ctx context.Context, userID string) ([]OwnedDev
 	devices := make([]OwnedDevice, 0)
 	for rows.Next() {
 		var device OwnedDevice
-		var displayName, heartbeat sql.NullString
-		if err := rows.Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt, &device.EnrollmentState); err != nil {
+		var displayName, heartbeat, configuration sql.NullString
+		if err := rows.Scan(&device.ID, &displayName, &heartbeat, &device.CreatedAt, &device.UpdatedAt, &configuration, &device.EnrollmentState); err != nil {
 			return nil, err
+		}
+		if configuration.Valid {
+			device.Configuration = json.RawMessage(configuration.String)
+			status := "assumed"
+			device.ConfigurationStatus = &status
 		}
 		if displayName.Valid {
 			device.DisplayName = &displayName.String

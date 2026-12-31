@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,12 +49,19 @@ func (s *Store) Load(ctx context.Context) error {
 			s.mu.Unlock()
 			return err
 		}
-		payload, err := ParsePayload([]byte(payloadText))
+		fields, err := parseQueuedActions([]byte(payloadText))
 		if err != nil {
 			s.mu.Lock()
 			s.loadErr = err
 			s.mu.Unlock()
 			return fmt.Errorf("invalid persisted action for device %q: %w", deviceID, err)
+		}
+		payload, err := json.Marshal(fields)
+		if err != nil {
+			s.mu.Lock()
+			s.loadErr = err
+			s.mu.Unlock()
+			return fmt.Errorf("encode persisted action for device %q: %w", deviceID, err)
 		}
 		loaded[deviceID] = payload
 	}
@@ -69,6 +77,34 @@ func (s *Store) Load(ctx context.Context) error {
 	s.loadErr = nil
 	s.mu.Unlock()
 	return nil
+}
+
+func parseQueuedActions(raw []byte) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(&fields); err != nil || len(fields) == 0 {
+		return nil, errors.New("invalid queued actions")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("invalid trailing JSON")
+	}
+	for name, value := range fields {
+		action, err := json.Marshal(map[string]json.RawMessage{name: value})
+		if err != nil {
+			return nil, err
+		}
+		normalized, err := ParsePayload(action)
+		if err != nil {
+			return nil, err
+		}
+		var normalizedFields map[string]json.RawMessage
+		if err := json.Unmarshal(normalized, &normalizedFields); err != nil {
+			return nil, err
+		}
+		fields[name] = normalizedFields[name]
+	}
+	return fields, nil
 }
 
 func ParsePayload(raw []byte) (json.RawMessage, error) {
@@ -248,35 +284,14 @@ func (s *Store) CreateDevice(ctx context.Context, deviceID string, displayName *
 }
 
 func (s *Store) Publish(ctx context.Context, deviceID string, payload json.RawMessage) error {
-	normalized, err := ParsePayload(payload)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM devices WHERE id = ?`, deviceID).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return repository.ErrNotFound
-		}
-		return err
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO pending_device_actions(device_id, payload, created_at, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(device_id) DO UPDATE SET
-			payload = excluded.payload,
-			updated_at = excluded.updated_at`,
-		deviceID, string(normalized), now, now); err != nil {
-		return err
-	}
-	s.pending[deviceID] = normalized
-	return nil
+	return s.publish(ctx, deviceID, nil, payload)
 }
 
 func (s *Store) PublishOwned(ctx context.Context, userID, deviceID string, payload json.RawMessage) error {
+	return s.publish(ctx, deviceID, &userID, payload)
+}
+
+func (s *Store) publish(ctx context.Context, deviceID string, userID *string, payload json.RawMessage) error {
 	normalized, err := ParsePayload(payload)
 	if err != nil {
 		return err
@@ -289,24 +304,49 @@ func (s *Store) PublishOwned(ctx context.Context, userID, deviceID string, paylo
 	}
 	defer tx.Rollback()
 	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM devices d
-		JOIN device_ownership o ON o.device_id=d.id
-		WHERE d.id=? AND o.owner_user_id=?`, deviceID, userID).Scan(&exists); err != nil {
+	query := `SELECT 1 FROM devices d WHERE d.id=?`
+	args := []any{deviceID}
+	if userID != nil {
+		query += ` AND EXISTS (SELECT 1 FROM device_ownership o WHERE o.device_id=d.id AND o.owner_user_id=?)`
+		args = append(args, *userID)
+	}
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return repository.ErrNotFound
 		}
 		return err
 	}
+	fields := make(map[string]json.RawMessage)
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT payload FROM pending_device_actions WHERE device_id=?`, deviceID).Scan(&existing); err == nil {
+		fields, err = parseQueuedActions([]byte(existing))
+		if err != nil {
+			return fmt.Errorf("invalid persisted actions: %w", err)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var update map[string]json.RawMessage
+	if err := json.Unmarshal(normalized, &update); err != nil {
+		return err
+	}
+	for name, value := range update {
+		fields[name] = value
+	}
+	merged, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at)
 		VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at`,
-		deviceID, string(normalized), now, now); err != nil {
+		deviceID, string(merged), now, now); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.pending[deviceID] = normalized
+	s.pending[deviceID] = merged
 	return nil
 }
 
@@ -353,7 +393,7 @@ func (s *Store) Consume(ctx context.Context, deviceID string) (json.RawMessage, 
 	if s.loadErr != nil {
 		return nil, false, s.loadErr
 	}
-	payload, ok := s.pending[deviceID]
+	_, ok := s.pending[deviceID]
 	if !ok {
 		return nil, false, nil
 	}
@@ -372,20 +412,40 @@ func (s *Store) Consume(ctx context.Context, deviceID string) (json.RawMessage, 
 		}
 		return nil, false, err
 	}
-	current, err := ParsePayload([]byte(persisted))
+	fields, err := parseQueuedActions([]byte(persisted))
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM pending_device_actions WHERE device_id = ?`, deviceID); err != nil {
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	name := names[0]
+	payload, err := json.Marshal(map[string]json.RawMessage{name: fields[name]})
+	if err != nil {
+		return nil, false, err
+	}
+	delete(fields, name)
+	var remaining []byte
+	if len(fields) == 0 {
+		_, err = tx.ExecContext(ctx, `DELETE FROM pending_device_actions WHERE device_id = ?`, deviceID)
+	} else {
+		remaining, err = json.Marshal(fields)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE pending_device_actions SET payload = ? WHERE device_id = ?`, string(remaining), deviceID)
+		}
+	}
+	if err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
-	delete(s.pending, deviceID)
-	if !bytes.Equal(payload, current) {
-		payload = current
+	if len(fields) == 0 {
+		delete(s.pending, deviceID)
+	} else {
+		s.pending[deviceID] = remaining
 	}
 	return append(json.RawMessage(nil), payload...), true, nil
 }

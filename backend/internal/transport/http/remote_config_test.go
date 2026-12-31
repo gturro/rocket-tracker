@@ -197,6 +197,41 @@ func TestInitialConfigDeviceAndAdminAccess(t *testing.T) {
 	}
 }
 
+func TestMultipleQueuedSettingsAreDeliveredIndividually(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := repository.New(db)
+	if err := store.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := store.IssueDeviceToken(ctx, "device-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := remoteconfig.NewStore(db)
+	for _, action := range []string{`{"brightness":200}`, `{"dateFormat":"YYYY-MM-DD"}`} {
+		if err := actions.Publish(ctx, "device-a", json.RawMessage(action)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := NewRouterWithActions(db, nil, actions, "admin-secret")
+	for _, want := range []string{`{"brightness":200}`, `{"dateFormat":"YYYY-MM-DD"}`} {
+		if w := requestDevice(t, h, http.MethodPost, "/api/v1/devices/heartbeat", token); w.Code != http.StatusOK {
+			t.Fatalf("pending heartbeat: status=%d body=%s", w.Code, w.Body)
+		}
+		if w := requestDevice(t, h, http.MethodGet, "/api/v1/devices/config", token); w.Code != http.StatusOK || w.Body.String() != want {
+			t.Fatalf("config: status=%d body=%s want=%s", w.Code, w.Body, want)
+		}
+	}
+	if w := requestDevice(t, h, http.MethodPost, "/api/v1/devices/heartbeat", token); w.Code != http.StatusNoContent {
+		t.Fatalf("heartbeat after consumption: status=%d", w.Code)
+	}
+}
+
 func TestAdminConfigEndpoints(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")

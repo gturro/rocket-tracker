@@ -520,6 +520,10 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	if _, err := store.AuthenticateDeviceToken(ctx, delivery.API.Token); err != nil {
 		t.Fatalf("invalid release proof revoked credential: %v", err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at)
+		VALUES(?, '{"wifi":{"ssid":"private-network","password":"secret"}}', 'now', 'now')`, deviceID); err != nil {
+		t.Fatal(err)
+	}
 	ack := func(release string) error {
 		t.Helper()
 		challenge, nonce, err := store.CreateEnrollmentChallenge(ctx, factoryID)
@@ -538,6 +542,11 @@ func TestEnrollmentSupersessionAndConfirmedRelease(t *testing.T) {
 	}
 	if err := ack(releaseID); err != nil {
 		t.Fatal(err)
+	}
+	var hasWifi bool
+	if err := db.QueryRowContext(ctx, `SELECT json_type(configuration,'$.wifi') IS NOT NULL
+		FROM device_saved_configurations WHERE device_id=?`, deviceID).Scan(&hasWifi); err != nil || hasWifi {
+		t.Fatalf("released device retained saved Wi-Fi details: %v, %v", hasWifi, err)
 	}
 	if _, err := store.ClaimEnrollment(ctx, three.Code, first.ID, true); err != ErrConflict {
 		t.Fatalf("revoked enrollment allowed claim before broker revocation confirmation: %v", err)

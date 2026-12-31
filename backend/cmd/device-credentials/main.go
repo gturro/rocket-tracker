@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/joho/godotenv"
+
 	"github.com/gturro/rocket-tracker/backend/internal/database"
 	"github.com/gturro/rocket-tracker/backend/internal/repository"
 )
@@ -81,6 +83,11 @@ func run(ctx context.Context, store *repository.Store, args []string, out io.Wri
 }
 
 func main() {
+	if os.Getenv("DOCKER_ENV") != "true" {
+		if err := godotenv.Load(); err != nil {
+			log.Printf("Failed to load .env: %v", err)
+		}
+	}
 	path := os.Getenv("DATABASE_PATH")
 	if path == "" {
 		path = "rocket-tracker.db"

@@ -66,7 +66,8 @@ provider credentials.
   `{"dateFormat":"YYYY-MM-DD"}`,
   `{"nightBrightness":{"enabled":true,"start":"22:00","end":"06:00","brightness":32}}`,
   `{"wifi":{"ssid":"Rocket WiFi","password":"network-password"}}`.
-  Only one action is returned per response.
+  Only one action is returned per response. Different settings remain queued
+  together; a later change to the same setting replaces its pending value.
 - `GET /api/v1/devices/initial-config` — own device token required; returns
   the initial template for a newly registered device, or `204` for devices
   registered before this feature. This endpoint is repeatable and does not
@@ -87,6 +88,14 @@ provider credentials.
 - `GET /api/v1/customer/devices/initial-config?device_id=...` — returns the
   initial template for an owned device. Administrators can use
   `GET /api/v1/admin/devices/initial-config?device_id=...`.
+
+The customer and admin device lists include `configuration` and
+`configuration_status` for each device. The configuration combines initial
+defaults with the last successfully queued value of each setting and persists
+after delivery. Its status is `assumed`, not confirmation that the device
+applied the values. Older devices can have `null` or partial configurations;
+unknown settings are omitted. Wi-Fi passwords are never returned, and the
+saved Wi-Fi SSID is removed when a device is released.
 
 Initial templates use the firmware defaults for brightness, timezone, time and
 date formats, and night brightness. Their `status` is `assumed`: the API has

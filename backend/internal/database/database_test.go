@@ -19,7 +19,7 @@ func TestSchemaAndSeed(t *testing.T) {
 	defer db.Close()
 
 	for query, want := range map[string]int{
-		"SELECT COUNT(*) FROM schema_migrations": 12,
+		"SELECT COUNT(*) FROM schema_migrations": 13,
 		"SELECT COUNT(*) FROM providers":         1,
 		"SELECT COUNT(*) FROM launch_statuses":   8,
 		"SELECT COUNT(*) FROM rocket_types":      20,
@@ -100,9 +100,12 @@ func TestInitialConfigurationMigrationDoesNotBackfillExistingDevices(t *testing.
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `
+		DROP TRIGGER save_queued_device_configuration;
+		DROP TRIGGER save_updated_device_configuration;
+		DROP TABLE device_saved_configurations;
 		DROP TRIGGER initialize_device_configuration;
 		DROP TABLE device_initial_configurations;
-		DELETE FROM schema_migrations WHERE version='011_device_initial_configuration.sql';
+		DELETE FROM schema_migrations WHERE version IN ('011_device_initial_configuration.sql','012_saved_device_configuration.sql');
 		INSERT INTO devices(id,created_at,updated_at) VALUES('existing','now','now');`); err != nil {
 		db.Close()
 		t.Fatal(err)
@@ -130,6 +133,51 @@ func TestInitialConfigurationMigrationDoesNotBackfillExistingDevices(t *testing.
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_initial_configurations WHERE device_id='new'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("deleted device template: count=%d err=%v", count, err)
+	}
+}
+
+func TestSavedConfigurationMigrationPreservesPendingActions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "database.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO devices(id,created_at,updated_at) VALUES
+			('new','now','now'),('old','now','now'),('unknown','now','now');
+		DROP TRIGGER initialize_saved_device_configuration;
+		DROP TRIGGER save_queued_device_configuration;
+		DROP TRIGGER save_updated_device_configuration;
+		DROP TABLE device_saved_configurations;
+		DELETE FROM schema_migrations WHERE version='012_saved_device_configuration.sql';
+		DELETE FROM device_initial_configurations WHERE device_id IN ('old','unknown');
+		INSERT INTO pending_device_actions(device_id,payload,created_at,updated_at) VALUES
+			('new','{"brightness":200}','now','now'),
+			('old','{"wifi":{"ssid":"Network","password":"secret"}}','now','now');`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var saved string
+	if err := db.QueryRowContext(ctx, `SELECT configuration FROM device_saved_configurations WHERE device_id='new'`).Scan(&saved); err != nil ||
+		!strings.Contains(saved, `"brightness":200`) || !strings.Contains(saved, `"dateFormat":"DD/MM"`) {
+		t.Fatalf("new device saved configuration: %s, %v", saved, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT configuration FROM device_saved_configurations WHERE device_id='old'`).Scan(&saved); err != nil ||
+		saved != `{"wifi":{"ssid":"Network"}}` {
+		t.Fatalf("old device saved configuration: %s, %v", saved, err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_saved_configurations WHERE device_id='unknown'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unknown settings were backfilled: count=%d err=%v", count, err)
 	}
 }
 

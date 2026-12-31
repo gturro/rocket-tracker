@@ -169,6 +169,10 @@ func (s *Store) AcknowledgeDeviceRelease(ctx context.Context, factoryID, release
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_device_actions WHERE device_id=?`, deviceID); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE device_saved_configurations SET configuration=json_remove(configuration,'$.wifi')
+			WHERE device_id=?`, deviceID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE device_releases SET completed_at=? WHERE id=?`, now, releaseID); err != nil {
 			return err
 		}

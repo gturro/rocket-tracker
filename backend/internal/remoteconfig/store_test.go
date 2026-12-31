@@ -129,6 +129,105 @@ func TestPublishValidationAndUnknownDevice(t *testing.T) {
 	}
 }
 
+func TestQueuedSettingsMergeAndSurviveReload(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := repository.New(db).RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	actions := NewStore(db)
+	for _, action := range []string{
+		`{"brightness":10}`,
+		`{"dateFormat":"YYYY-MM-DD"}`,
+		`{"brightness":200}`,
+	} {
+		if err := actions.Publish(ctx, "device-a", json.RawMessage(action)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloaded := NewStore(db)
+	if err := reloaded.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"brightness":200}`, `{"dateFormat":"YYYY-MM-DD"}`} {
+		payload, ok, err := reloaded.Consume(ctx, "device-a")
+		if err != nil || !ok || string(payload) != want {
+			t.Fatalf("consume = %s, %v, %v; want %s", payload, ok, err, want)
+		}
+	}
+	if reloaded.Pending("device-a") {
+		t.Fatal("actions remained pending")
+	}
+	devices, err := repository.New(db).ListDevices(ctx)
+	if err != nil || len(devices) != 1 || !strings.Contains(string(devices[0].Configuration), `"brightness":200`) ||
+		!strings.Contains(string(devices[0].Configuration), `"dateFormat":"YYYY-MM-DD"`) {
+		t.Fatalf("saved settings after consumption: %+v, %v", devices, err)
+	}
+}
+
+func TestQueueAndSavedConfigurationAreAtomic(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := repository.New(db).RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	actions := NewStore(db)
+	if err := actions.SetBrightness(ctx, "device-a", 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_saved_configuration BEFORE UPDATE ON device_saved_configurations
+		BEGIN SELECT RAISE(FAIL, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := actions.SetBrightness(ctx, "device-a", 20); err == nil {
+		t.Fatal("queue accepted an update that could not be saved")
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_saved_configuration`); err != nil {
+		t.Fatal(err)
+	}
+	payload, ok, err := actions.Consume(ctx, "device-a")
+	if err != nil || !ok || string(payload) != `{"brightness":10}` {
+		t.Fatalf("queue changed despite failed save: %s, %v, %v", payload, ok, err)
+	}
+}
+
+func TestExistingDeviceSavedConfigurationIsPartial(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := repository.New(db)
+	if err := repo.RegisterDevice(ctx, "device-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM device_initial_configurations WHERE device_id='device-a';
+		DELETE FROM device_saved_configurations WHERE device_id='device-a'`); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := repo.ListDevices(ctx)
+	if err != nil || len(devices) != 1 || devices[0].Configuration != nil || devices[0].ConfigurationStatus != nil {
+		t.Fatalf("unknown configuration: %+v, %v", devices, err)
+	}
+	if err := NewStore(db).SetBrightness(ctx, "device-a", 75); err != nil {
+		t.Fatal(err)
+	}
+	devices, err = repo.ListDevices(ctx)
+	if err != nil || len(devices) != 1 || string(devices[0].Configuration) != `{"brightness":75}` ||
+		devices[0].ConfigurationStatus == nil || *devices[0].ConfigurationStatus != "assumed" {
+		t.Fatalf("partial configuration: %+v, %v", devices, err)
+	}
+}
+
 func TestConsumeRejectsProhibitedPersistedAction(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(ctx, ":memory:")

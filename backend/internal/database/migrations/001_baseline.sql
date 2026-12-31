@@ -1,6 +1,6 @@
 CREATE TABLE providers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
+    name TEXT NOT NULL UNIQUE,
     domain TEXT,
     launches_url TEXT,
     events_url TEXT,
@@ -9,12 +9,12 @@ CREATE TABLE providers (
 
 CREATE TABLE launch_statuses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL
+    name TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE rocket_types (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
+    name TEXT NOT NULL UNIQUE,
     priority TEXT NOT NULL,
     characteristics TEXT NOT NULL,
     trajectory TEXT NOT NULL,

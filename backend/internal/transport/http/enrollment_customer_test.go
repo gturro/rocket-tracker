@@ -111,13 +111,18 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 		Devices []struct {
 			ID              string `json:"id"`
 			EnrollmentState string `json:"enrollment_state"`
+			Configuration   struct {
+				Brightness int `json:"brightness"`
+			} `json:"configuration"`
+			ConfigurationStatus string `json:"configuration_status"`
 		} `json:"devices"`
 		PollInterval int `json:"poll_interval_seconds"`
 	}
 	if err := json.Unmarshal(listed.Body.Bytes(), &devices); err != nil {
 		t.Fatal(err)
 	}
-	if len(devices.Devices) != 1 || devices.Devices[0].ID != "owned-device" || devices.PollInterval != 5 {
+	if len(devices.Devices) != 1 || devices.Devices[0].ID != "owned-device" || devices.PollInterval != 5 ||
+		devices.Devices[0].Configuration.Brightness != 128 || devices.Devices[0].ConfigurationStatus != "assumed" {
 		t.Fatalf("customer saw non-owned device or invalid polling data: %+v", devices)
 	}
 
@@ -153,9 +158,29 @@ func TestCustomerRoutesEnforceOwnershipRoleCSRFAndOrigin(t *testing.T) {
 		t.Fatalf("owner config action: status=%d pending=%v body=%s",
 			queuedConfig.Code, actions.Pending("owned-device"), queuedConfig.Body)
 	}
+	saved := request(http.MethodGet, "/api/v1/customer/devices", "", ownerSession.Token, "", "")
+	if saved.Code != http.StatusOK || !strings.Contains(saved.Body.String(), `"brightness":255`) ||
+		!strings.Contains(saved.Body.String(), `"ssid":"Rocket WiFi"`) || strings.Contains(saved.Body.String(), "new-password") ||
+		strings.Contains(saved.Body.String(), `"password"`) || !strings.Contains(saved.Body.String(), `"configuration_status":"assumed"`) {
+		t.Fatalf("saved configuration: status=%d body=%s", saved.Code, saved.Body)
+	}
+	initial = request(http.MethodGet, "/api/v1/customer/devices/initial-config?"+query, "", ownerSession.Token, "", "")
+	if initial.Code != http.StatusOK || !strings.Contains(initial.Body.String(), `"brightness":128`) ||
+		strings.Contains(initial.Body.String(), `"wifi"`) {
+		t.Fatalf("initial template changed: status=%d body=%s", initial.Code, initial.Body)
+	}
 	consumedConfig, ok, err := actions.Consume(ctx, "owned-device")
+	if err != nil || !ok || string(consumedConfig) != `{"brightness":255}` || !actions.Pending("owned-device") {
+		t.Fatalf("owner brightness payload = %s, ok=%v, err=%v", consumedConfig, ok, err)
+	}
+	consumedConfig, ok, err = actions.Consume(ctx, "owned-device")
 	if err != nil || !ok || string(consumedConfig) != wifiConfig {
 		t.Fatalf("owner config payload = %s, ok=%v, err=%v", consumedConfig, ok, err)
+	}
+	refreshedDevices := request(http.MethodGet, "/api/v1/customer/devices", "", ownerSession.Token, "", "")
+	if !strings.Contains(refreshedDevices.Body.String(), `"brightness":255`) ||
+		!strings.Contains(refreshedDevices.Body.String(), `"ssid":"Rocket WiFi"`) {
+		t.Fatalf("saved settings lost after consumption: %s", refreshedDevices.Body)
 	}
 	resetThroughConfig := request(http.MethodPut, "/api/v1/customer/devices/config?"+query, `{"resetNvs":true}`,
 		ownerSession.Token, ownerSession.CSRFToken, "https://dashboard.test")
